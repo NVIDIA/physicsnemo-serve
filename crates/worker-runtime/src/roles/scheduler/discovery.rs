@@ -111,16 +111,22 @@ struct RegistryModelCacheWarmup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RegistryDevice<'a> {
     VerifiedUuid(&'a str),
+    MatchedUuid(&'a str),
     LegacyIndex(u32),
 }
 
 impl RegistryWorkerMetadata {
-    fn device(&self) -> Option<RegistryDevice<'_>> {
+    fn device(&self, local_uuids: &HashSet<&str>) -> Option<RegistryDevice<'_>> {
         // Native GPU admission verified this UUID against the selected CUDA device.
         if self.physical_device_kind.as_deref() == Some("gpu") {
             self.device_uuid
                 .as_deref()
                 .map(RegistryDevice::VerifiedUuid)
+        } else if let Some(uuid) = self.device_uuid.as_deref()
+            && local_uuids.contains(uuid)
+        {
+            // Python launchers report the UUID that Torch observed under its CUDA mask.
+            Some(RegistryDevice::MatchedUuid(uuid))
         } else {
             Some(RegistryDevice::LegacyIndex(self.device_index))
         }
@@ -416,9 +422,13 @@ fn find_schedulable_gpus(
     local_gpus: Vec<ResourceInfo>,
     registry_workers: Vec<RegistryWorkerMetadata>,
 ) -> Vec<ResourceInfo> {
+    let local_uuids = local_gpus
+        .iter()
+        .filter_map(|gpu| gpu.device_uuid.as_deref())
+        .collect();
     let mut registry_workers_by_device = HashMap::new();
     for worker in &registry_workers {
-        let Some(device) = worker.device() else {
+        let Some(device) = worker.device(&local_uuids) else {
             warn!(stream = %worker.stream, "GPU registry worker is missing its verified UUID");
             continue;
         };
@@ -451,14 +461,19 @@ fn find_schedulable_gpus(
             continue;
         }
 
-        // Prefer a verified UUID over a legacy index claim on the same GPU.
-        let verified_worker = local_gpu
-            .device_uuid
-            .as_deref()
+        // Native admission takes precedence, followed by an exact NVML UUID match.
+        let uuid = local_gpu.device_uuid.as_deref();
+        let verified_worker = uuid
             .and_then(|uuid| registry_workers_by_device.get(&RegistryDevice::VerifiedUuid(uuid)));
-        let worker = verified_worker.or_else(|| {
-            registry_workers_by_device.get(&RegistryDevice::LegacyIndex(local_gpu.resource_id))
-        });
+        let worker = verified_worker
+            .or_else(|| {
+                uuid.and_then(|uuid| {
+                    registry_workers_by_device.get(&RegistryDevice::MatchedUuid(uuid))
+                })
+            })
+            .or_else(|| {
+                registry_workers_by_device.get(&RegistryDevice::LegacyIndex(local_gpu.resource_id))
+            });
         let Some(worker) = worker else {
             debug!(
                 resource_id = local_gpu.resource_id,
@@ -859,6 +874,32 @@ mod tests {
             .unwrap();
         assert_eq!(small.total_memory_mb, 24_000);
         assert_eq!(small.resource_id, 0);
+    }
+
+    #[test]
+    fn find_schedulable_gpus_matches_masked_python_worker_by_uuid() {
+        let local_gpus = serde_json::from_str(
+            r#"[
+                {"resource_id":0,"stream_name":"local:0","device_uuid":"GPU-00000000-0000-0000-0000-000000000001","total_memory_mb":24576,"used_memory_mb":0},
+                {"resource_id":1,"stream_name":"local:1","device_uuid":"GPU-00000000-0000-0000-0000-000000000002","total_memory_mb":81920,"used_memory_mb":0}
+            ]"#,
+        )
+        .unwrap();
+        let registry_workers = serde_json::from_str(
+            r#"[
+                {"stream":"execute.python.gpu.demo:gpu:local:0","device_index":0,"device_uuid":"GPU-00000000-0000-0000-0000-000000000002","executor_class":"python.gpu.demo"},
+                {"stream":"legacy:0","device_index":0,"device_uuid":"GPU-0"}
+            ]"#,
+        )
+        .unwrap();
+
+        let resources = find_schedulable_gpus(local_gpus, registry_workers);
+        assert_eq!(resources.len(), 2);
+        assert_eq!(resources[0].stream_name, "legacy:0");
+        let masked = &resources[1];
+        assert_eq!(masked.stream_name, "execute.python.gpu.demo:gpu:local:0");
+        assert_eq!(masked.resource_id, 1);
+        assert!(masked.available_memory_mb(80) >= 40 * 1024);
     }
 
     #[test]

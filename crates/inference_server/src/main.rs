@@ -6,15 +6,40 @@
 use anyhow::Context;
 use inference_server::artifact_store::ArtifactStore;
 use inference_server::config::ServerConfig;
+use inference_server::request_validation::{
+    run_offline_validation, run_request_ingress_resolution,
+};
 use inference_server::state::AppState;
 use std::collections::HashSet;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
 use tracing::{info, warn};
 
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("--validate-request") => {
+            anyhow::ensure!(
+                args.next().is_none(),
+                "--validate-request takes no arguments"
+            );
+            run_offline_validation(io::stdin().lock(), io::stdout().lock())
+        }
+        Some("--read-request-ingress") => {
+            anyhow::ensure!(
+                args.next().is_none(),
+                "--read-request-ingress takes no arguments"
+            );
+            run_request_ingress_resolution(io::stdin().lock(), io::stdout().lock())
+        }
+        _ => run_server(),
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run_server() -> anyhow::Result<()> {
     init_tracing();
 
     let config = ServerConfig::from_env().context("Failed to load configuration")?;

@@ -23,6 +23,15 @@ if(NOT backends)
   message(FATAL_ERROR "Enable at least one model backend: AOTI or TensorRT")
 endif()
 find_package(PhysicsNeMoInference 0.1 CONFIG REQUIRED COMPONENTS ${backends})
+# CMake can fall back to its package search when the pinned directory is unsuitable.
+if(DEFINED PNMS_EXPECTED_INFERENCE_SDK_CONFIG)
+  file(REAL_PATH "${PNMS_EXPECTED_INFERENCE_SDK_CONFIG}" expected_sdk_config)
+  file(REAL_PATH "${PhysicsNeMoInference_CONFIG}" selected_sdk_config)
+  if(NOT selected_sdk_config STREQUAL expected_sdk_config)
+    message(FATAL_ERROR "CMake selected a different PhysicsNeMoInference SDK.\n"
+      "  Expected: ${expected_sdk_config}\n  Selected: ${selected_sdk_config}")
+  endif()
+endif()
 find_package(Torch REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 find_package(VTK REQUIRED COMPONENTS

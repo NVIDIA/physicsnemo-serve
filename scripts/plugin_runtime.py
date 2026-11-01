@@ -13,8 +13,9 @@ import queue
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import yaml
 from plugin_sdk import (
@@ -247,11 +248,20 @@ def ensure_plugin_support_path() -> None:
 
 def plugin_dirs() -> list[Path]:
     raw = os.environ.get("PLUGIN_DIR") or ""
+    # An existing explicit manifest may contain path-list separators.
+    manifest = Path(os.path.expanduser(raw.strip()))
+    if manifest.name == DEFAULT_PLUGIN_MANIFEST_NAME and os.path.isfile(manifest):
+        return [manifest.parent.resolve() / manifest.name]
+
     dirs: list[Path] = []
     for item in raw.replace(",", os.pathsep).split(os.pathsep):
         candidate = item.strip()
         if candidate:
-            dirs.append(Path(candidate).expanduser().resolve())
+            path = Path(candidate).expanduser()
+            if path.name == DEFAULT_PLUGIN_MANIFEST_NAME and path.is_file():
+                dirs.append(path.parent.resolve() / path.name)
+            else:
+                dirs.append(path.resolve())
     return dirs
 
 
@@ -268,12 +278,47 @@ def ensure_workflow_enabled(workflow_id: str) -> None:
         )
 
 
-def load_plugin_manifest(manifest_path: Path) -> dict[str, Any]:
+class _IngressYAMLConstructor(yaml.constructor.SafeConstructor):
+    pass
+
+
+_IngressYAMLConstructor.add_constructor(
+    "tag:yaml.org,2002:timestamp", _IngressYAMLConstructor.construct_scalar
+)
+
+
+class PluginManifestLoader(yaml.SafeLoader):
+    def construct_document(self, node):
+        if isinstance(node, yaml.MappingNode) and node.tag == self.DEFAULT_MAPPING_TAG:
+            self.flatten_mapping(node)
+            for index, (key, value) in enumerate(node.value):
+                if key.tag == self.DEFAULT_SCALAR_TAG and key.value == "ingress":
+                    # HTTP reads date-like scalars as text. Construct ingress separately
+                    # so a YAML alias outside ingress keeps its usual type.
+                    ingress = copy.copy(value)
+                    self.constructed_objects[ingress] = (
+                        _IngressYAMLConstructor().construct_document(value)
+                    )
+                    node.value[index] = key, ingress
+        return super().construct_document(node)
+
+
+def load_plugin_manifest(
+    manifest_path: Path,
+    *,
+    resolve_request_ingress: Callable[[Path, bytes], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     with manifest_path.open("r", encoding="utf-8") as handle:
-        manifest = yaml.safe_load(handle) or {}
+        contents = handle.read()
+    manifest = yaml.load(contents, Loader=PluginManifestLoader) or {}
     if not isinstance(manifest, dict):
         raise ValueError(f"Plugin manifest must be a mapping: {manifest_path}")
-    return expand_plugin_manifest(manifest)
+    ingress = (
+        resolve_request_ingress(manifest_path, contents.encode("utf-8"))
+        if resolve_request_ingress is not None
+        else None
+    )
+    return expand_plugin_manifest(manifest, request_ingress=ingress)
 
 
 def _validate_pipeline_stage_handlers(stages: Any) -> None:
@@ -292,7 +337,9 @@ def _validate_pipeline_stage_handlers(stages: Any) -> None:
             )
 
 
-def expand_plugin_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+def expand_plugin_manifest(
+    manifest: dict[str, Any], *, request_ingress: dict[str, Any] | None = None
+) -> dict[str, Any]:
     expanded = copy.deepcopy(manifest)
 
     metadata = expanded.setdefault("metadata", {})
@@ -303,15 +350,17 @@ def expand_plugin_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(pipeline, dict):
         raise ValueError("Plugin manifest pipeline must be an object")
 
-    ingress = expanded.setdefault("ingress", {})
-    if not isinstance(ingress, dict):
-        raise ValueError("Plugin manifest ingress must be an object")
+    if request_ingress is None:
+        ingress = expanded.setdefault("ingress", {})
+        if not isinstance(ingress, dict):
+            raise ValueError("Plugin manifest ingress must be an object")
+        _normalize_ingress_aliases(ingress)
+    else:
+        expanded["ingress"] = copy.deepcopy(request_ingress)
 
     runtime = expanded.setdefault("runtime", {})
     if not isinstance(runtime, dict):
         raise ValueError("Plugin manifest runtime must be an object")
-
-    _normalize_ingress_aliases(ingress)
 
     runtime_profile = str(runtime.get("profile") or "").strip()
     if runtime_profile:
@@ -503,13 +552,25 @@ def _merge_missing(target: Any, defaults: Any) -> Any:
     return target
 
 
-def resolve_plugin_manifest(workflow_id: str) -> tuple[Path, dict[str, Any]]:
+def resolve_plugin_manifest(
+    workflow_id: str,
+    *,
+    manifest_loader: Callable[[Path], dict[str, Any]] | None = None,
+) -> tuple[Path, dict[str, Any]]:
     ensure_workflow_enabled(workflow_id)
 
-    for plugin_dir in plugin_dirs():
+    load_manifest = manifest_loader or load_plugin_manifest
+    search_paths = plugin_dirs()
+    for plugin_dir in search_paths:
+        if plugin_dir.name == DEFAULT_PLUGIN_MANIFEST_NAME and plugin_dir.is_file():
+            manifest = load_manifest(plugin_dir)
+            if manifest.get("metadata", {}).get("id") == workflow_id:
+                return plugin_dir.parent, manifest
+            continue
+
         child_manifest = plugin_dir / workflow_id / DEFAULT_PLUGIN_MANIFEST_NAME
         if child_manifest.is_file():
-            manifest = load_plugin_manifest(child_manifest)
+            manifest = load_manifest(child_manifest)
             manifest_id = manifest.get("metadata", {}).get("id")
             if manifest_id and manifest_id != workflow_id:
                 raise ValueError(
@@ -519,12 +580,12 @@ def resolve_plugin_manifest(workflow_id: str) -> tuple[Path, dict[str, Any]]:
 
         direct_manifest = plugin_dir / DEFAULT_PLUGIN_MANIFEST_NAME
         if direct_manifest.is_file():
-            manifest = load_plugin_manifest(direct_manifest)
+            manifest = load_manifest(direct_manifest)
             if manifest.get("metadata", {}).get("id") == workflow_id:
                 return plugin_dir, manifest
 
     raise ValueError(
-        f"Plugin workflow '{workflow_id}' not found in plugin directories: {plugin_dirs()}"
+        f"Plugin workflow '{workflow_id}' not found in plugin directories: {search_paths}"
     )
 
 
@@ -550,6 +611,25 @@ def load_plugin_module(
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def apply_pipeline_updates(payload: dict[str, Any], updates: Any) -> None:
+    """Copy allowed execute-stage updates into the downstream pipeline payload."""
+    if not isinstance(updates, dict):
+        return
+
+    for key in (
+        "operation",
+        "parameters",
+        "request",
+        "resource_profile",
+        "batch_profile",
+        "prefetch_plan",
+        "fanout_profile",
+        "fanout_items",
+    ):
+        if key in updates:
+            payload[key] = copy.deepcopy(updates[key])
 
 
 def build_context(payload: dict[str, Any]) -> dict[str, Any]:
@@ -681,16 +761,9 @@ def build_prior_result(payload: dict[str, Any]) -> PriorResult[Any]:
     result_payload.pop("workflow", None)
     execution_time = result_payload.pop("execution_time_seconds", None)
 
-    outputs = _output_refs_from_artifacts(artifacts)
-    if not outputs and output_path:
-        outputs = [
-            OutputRef(
-                name="primary",
-                media_type="application/octet-stream",
-                path=str(output_path),
-                primary=True,
-            )
-        ]
+    outputs = _output_refs_from_artifacts(
+        artifacts, output_path=str(output_path) if output_path else None
+    )
 
     primary_output = next((output for output in outputs if output.primary), None)
     if primary_output is None and outputs:
@@ -780,6 +853,84 @@ def legacy_artifacts_from_outputs(
     return artifacts
 
 
+def _output_artifact_path(artifact: dict[str, Any]) -> str:
+    return str(
+        artifact.get("storage_path")
+        or artifact.get("path")
+        or artifact.get("output_path")
+        or ""
+    )
+
+
+def primary_artifact_path(artifacts: Any) -> str | None:
+    if isinstance(artifacts, list):
+        for artifact in artifacts:
+            if isinstance(artifact, dict) and artifact.get("primary"):
+                if path := _output_artifact_path(artifact):
+                    return path
+    return None
+
+
+def merge_artifact_lists(
+    prior: Any,
+    current: Any,
+    *,
+    field_precedence: Literal["prior", "current"] | None = None,
+) -> list[Any]:
+    """Merge matching artifacts by path and name, keeping their first position."""
+    merged: list[Any] = []
+    positions: dict[tuple[str, str], int] = {}
+    for artifact in [
+        *(prior if isinstance(prior, list) else []),
+        *(current if isinstance(current, list) else []),
+    ]:
+        if not isinstance(artifact, dict):
+            if artifact not in merged:
+                merged.append(artifact)
+            continue
+        path = _output_artifact_path(artifact)
+        name = str(artifact.get("name") or "")
+        key = (path, name)
+        if not any(key):
+            if artifact not in merged:
+                merged.append(artifact)
+            continue
+        if key in positions:
+            position = positions[key]
+            if field_precedence == "prior":
+                artifact = {**artifact, **merged[position]}
+            elif field_precedence == "current":
+                artifact = {**merged[position], **artifact}
+            merged[position] = artifact
+        else:
+            positions[key] = len(merged)
+            merged.append(artifact)
+    return merged
+
+
+def merge_registered_artifacts(
+    artifacts: Any, outputs: OutputRegistry | Any, *, output_path: Any = None
+) -> list[Any]:
+    registered_artifacts = legacy_artifacts_from_outputs(outputs)
+    if (
+        registered_artifacts
+        and isinstance(output_path, str)
+        and output_path
+        and isinstance(artifacts, list)
+        and len(artifacts) == 1
+        and isinstance(artifact := artifacts[0], dict)
+    ):
+        # A named download can only fall back to output_path for a sole artifact.
+        path = artifact.get(
+            "storage_path", artifact.get("path", artifact.get("output_path"))
+        )
+        if not isinstance(path, str):
+            artifacts = [{**artifact, "storage_path": output_path}]
+    return merge_artifact_lists(
+        artifacts, registered_artifacts, field_precedence="prior"
+    )
+
+
 def primary_output_path_from_outputs(outputs: OutputRegistry | Any) -> str | None:
     if outputs is None:
         return None
@@ -807,7 +958,9 @@ def merge_registered_outputs_into_result(
         merged["artifacts"] = registered_outputs
 
     if merged.get("output_path") in (None, ""):
-        primary_output_path = primary_output_path_from_outputs(outputs)
+        primary_output_path = primary_artifact_path(
+            merged.get("artifacts")
+        ) or primary_output_path_from_outputs(outputs)
         if primary_output_path is not None:
             merged["output_path"] = primary_output_path
 
@@ -857,30 +1010,76 @@ def _coerce_input_artifacts(raw_artifacts: Any) -> list[InputArtifact]:
     return artifacts
 
 
-def _output_refs_from_artifacts(raw_artifacts: Any) -> list[OutputRef]:
+def _output_refs_from_artifacts(
+    raw_artifacts: Any, *, output_path: str | None = None
+) -> list[OutputRef]:
     if not isinstance(raw_artifacts, list):
-        return []
+        raw_artifacts = []
 
     outputs: list[OutputRef] = []
     for index, raw_artifact in enumerate(raw_artifacts):
         if isinstance(raw_artifact, OutputRef):
-            outputs.append(raw_artifact)
-            continue
-        if not isinstance(raw_artifact, dict):
-            continue
-        outputs.append(
-            OutputRef(
+            output = raw_artifact
+        elif isinstance(raw_artifact, dict):
+            output = OutputRef(
                 name=str(raw_artifact.get("name") or f"output-{index}"),
                 media_type=str(
                     raw_artifact.get("media_type") or "application/octet-stream"
                 ),
-                path=str(
-                    raw_artifact.get("storage_path") or raw_artifact.get("path") or ""
-                ),
-                primary=bool(raw_artifact.get("primary")) or index == 0,
+                path=_output_artifact_path(raw_artifact),
+                primary=bool(raw_artifact.get("primary")),
             )
-        )
-    return outputs
+        else:
+            continue
+        outputs.append(output)
+
+    primary_index = next(
+        (index for index, output in enumerate(outputs) if output.primary), None
+    )
+    # A legacy output_path can select a file without an artifact entry.
+    if output_path:
+        # A sole legacy descriptor can supply metadata and omit its storage path.
+        if len(outputs) == 1 and not outputs[0].path:
+            outputs[0] = replace(outputs[0], path=output_path)
+        selected_path = Path(output_path)
+        if (
+            primary_index is None
+            or not outputs[primary_index].path
+            or Path(outputs[primary_index].path) != selected_path
+        ):
+            primary_index = next(
+                (
+                    index
+                    for index, output in enumerate(outputs)
+                    if output.path and Path(output.path) == selected_path
+                ),
+                len(outputs),
+            )
+            if primary_index == len(outputs):
+                name = "primary"
+                names = {output.name for output in outputs}
+                suffix = len(outputs)
+                while name in names:
+                    name = f"output-{suffix}"
+                    suffix += 1
+                outputs.append(
+                    OutputRef(
+                        name=name,
+                        media_type="application/octet-stream",
+                        path=output_path,
+                        primary=True,
+                    )
+                )
+
+    # Legacy artifact dictionaries implicitly marked the first entry as primary.
+    if outputs and primary_index is None and isinstance(raw_artifacts[0], dict):
+        primary_index = 0
+    return [
+        output
+        if output.primary == (index == primary_index)
+        else replace(output, primary=index == primary_index)
+        for index, output in enumerate(outputs)
+    ]
 
 
 def get_workflow_schema_source(module: Any, workflow_id: str) -> Any:

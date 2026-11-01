@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <thread>
 
@@ -57,12 +58,32 @@ void require(bool value, const std::string& message) {
 void cancelled(const std::function<bool()>& callback) {
   if (callback && callback()) throw std::runtime_error("native workflow cancelled");
 }
-bool identifier(const std::string& name) {
+bool identifier(std::string_view name, std::string_view punctuation = "_-") {
   return !name.empty() && name.size() <= 128 &&
-      std::ranges::all_of(name, [](unsigned char c) {
+      std::ranges::all_of(name, [punctuation](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-               (c >= '0' && c <= '9') || c == '_' || c == '-';
+               (c >= '0' && c <= '9') || punctuation.find(c) != punctuation.npos;
       });
+}
+bool asset_alias(std::string_view name) {
+  // Match the authoring path syntax without changing the exact lookup key.
+  constexpr std::string_view characters =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-";
+  if (name.empty() || name.size() > 128 || name.front() == '/' ||
+      name.find_first_not_of(characters) != name.npos)
+    return false;
+  bool has_filename = false;
+  while (!name.empty()) {
+    const auto slash = name.find('/');
+    const auto part = name.substr(0, slash);
+    if (!part.empty() && part != ".") {
+      if (part.back() == '.') return false;
+      has_filename = true;
+    }
+    if (slash == name.npos) break;
+    name.remove_prefix(slash + 1);
+  }
+  return has_filename;
 }
 void exact_names(const Json& object, const std::vector<sdk::TensorSpec>& specs,
                  const std::string& context) {
@@ -449,7 +470,7 @@ class WorkflowHost::Impl {
     assets = config.value("assets", Json::object());
     require(assets.is_object(), "assets must be a fixed name-to-path object");
     for (const auto& [name,path] : assets.items()) {
-      require(identifier(name), "invalid asset name");
+      require(asset_alias(name), "invalid asset name");
       (void)regular_path(path.get<std::string>());
     }
 #ifdef PNMS_HAS_MOCK
@@ -499,7 +520,7 @@ class WorkflowHost::Impl {
         std::set<std::string> fields;
         for (const auto& [name,entry] : mapping.at(direction).items()) {
           const auto field = entry.at(std::string(direction) == "inputs" ? "request_field" : "response_field").get<std::string>();
-          require(identifier(field) && fields.insert(field).second,"mapping fields must be unique identifiers");
+          require(identifier(field,"_.-") && fields.insert(field).second,"mapping fields must be unique identifiers");
           const auto codec = entry.at("codec").get<std::string>();
           require(codec == "json-array-fp32" || codec == "raw-fp32-le","unsupported tensor codec: " + codec);
           if (codec == "raw-fp32-le")

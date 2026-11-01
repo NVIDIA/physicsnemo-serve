@@ -23,6 +23,7 @@ where
 pub const DEFAULT_PLUGIN_MANIFEST_NAME: &str = "plugin.yaml";
 const DEFAULT_EXECUTOR_CLASS: &str = "default";
 const SUPPORTED_PIPELINE_PROFILES: &str = "batch, default, ensemble, postprocess, prefetch, simple";
+const INVALID_DEFAULT_OPERATION: &str = "ingress.operations.default must be a non-empty string";
 
 mod discovery;
 mod readiness;
@@ -266,8 +267,7 @@ pub struct RegisteredPlugin {
 
 impl PluginManifest {
     pub fn from_yaml_str(input: &str) -> Result<Self> {
-        let mut value: serde_json::Value =
-            serde_yaml::from_str(input).context("failed to parse plugin manifest YAML")?;
+        let mut value = decode_manifest_yaml(input)?;
         if value
             .as_object()
             .is_some_and(|manifest| manifest.get("configuration").is_some_and(|v| v.is_null()))
@@ -288,84 +288,7 @@ impl PluginManifest {
             bail!("configuration must be an object when provided");
         }
 
-        if self.ingress.content_types.is_empty() {
-            bail!("ingress.content_types must contain at least one content type");
-        }
-        for content_type in &self.ingress.content_types {
-            validate_non_empty("ingress.content_types[]", content_type)?;
-        }
-        if !self
-            .ingress
-            .content_types
-            .iter()
-            .any(|content_type| content_type == &self.ingress.default_content_type)
-        {
-            bail!(
-                "default content type '{}' must be present in ingress.content_types",
-                self.ingress.default_content_type
-            );
-        }
-
-        if self.ingress.operations.allowed.is_empty() {
-            bail!("ingress.operations.allowed must contain at least one operation");
-        }
-        for operation in &self.ingress.operations.allowed {
-            validate_non_empty("ingress.operations.allowed[]", operation)?;
-        }
-        if !self
-            .ingress
-            .operations
-            .allowed
-            .iter()
-            .any(|operation| operation == &self.ingress.operations.default)
-        {
-            bail!(
-                "default operation '{}' must be present in ingress.operations.allowed",
-                self.ingress.operations.default
-            );
-        }
-
-        if !self.ingress.files.is_empty()
-            && !self
-                .ingress
-                .content_types
-                .iter()
-                .any(|content_type| content_type == "multipart/form-data")
-        {
-            bail!("file upload fields require 'multipart/form-data' in ingress.content_types");
-        }
-        for file in &self.ingress.files {
-            validate_non_empty("ingress.files[].name", &file.name)?;
-            if file.media_types.is_empty() {
-                bail!(
-                    "ingress.files entry '{}' must declare at least one media type",
-                    file.name
-                );
-            }
-        }
-
-        validate_schema_source(
-            self.ingress.json_schema.as_deref(),
-            self.ingress.json_schema_inline.as_ref(),
-            "ingress.json_schema",
-            "ingress.json_schema_inline",
-            self.ingress
-                .content_types
-                .iter()
-                .any(|content_type| content_type == "application/json")
-                && self.runtime.kind != "python",
-        )?;
-        validate_schema_source(
-            self.ingress.form_schema.as_deref(),
-            self.ingress.form_schema_inline.as_ref(),
-            "ingress.form_schema",
-            "ingress.form_schema_inline",
-            self.ingress
-                .content_types
-                .iter()
-                .any(|content_type| content_type == "multipart/form-data")
-                && self.runtime.kind != "python",
-        )?;
+        self.ingress.validate(self.runtime.kind != "python")?;
 
         if self.pipeline.stages.is_empty() {
             bail!("pipeline.stages must contain at least one stage");
@@ -495,6 +418,91 @@ impl PluginManifest {
                 path_check.kind.as_deref(),
             )?;
         }
+
+        Ok(())
+    }
+}
+
+impl PluginIngress {
+    fn validate(&self, require_authored_schemas: bool) -> Result<()> {
+        if self.content_types.is_empty() {
+            bail!("ingress.content_types must contain at least one content type");
+        }
+        for content_type in &self.content_types {
+            validate_non_empty("ingress.content_types[]", content_type)?;
+        }
+        if !self
+            .content_types
+            .iter()
+            .any(|content_type| content_type == &self.default_content_type)
+        {
+            bail!(
+                "default content type '{}' must be present in ingress.content_types",
+                self.default_content_type
+            );
+        }
+
+        if self.operations.allowed.is_empty() {
+            bail!("ingress.operations.allowed must contain at least one operation");
+        }
+        for operation in &self.operations.allowed {
+            validate_non_empty("ingress.operations.allowed[]", operation)?;
+        }
+        if self.operations.default.trim().is_empty() {
+            bail!(INVALID_DEFAULT_OPERATION);
+        }
+        if !self
+            .operations
+            .allowed
+            .iter()
+            .any(|operation| operation == &self.operations.default)
+        {
+            bail!(
+                "default operation '{}' must be present in ingress.operations.allowed",
+                self.operations.default
+            );
+        }
+
+        if !self.files.is_empty()
+            && !self
+                .content_types
+                .iter()
+                .any(|content_type| content_type == "multipart/form-data")
+        {
+            bail!("file upload fields require 'multipart/form-data' in ingress.content_types");
+        }
+        for file in &self.files {
+            validate_non_empty("ingress.files[].name", &file.name)?;
+            if file.media_types.is_empty() {
+                bail!(
+                    "ingress.files entry '{}' must declare at least one media type",
+                    file.name
+                );
+            }
+        }
+
+        validate_schema_source(
+            self.json_schema.as_deref(),
+            self.json_schema_inline.as_ref(),
+            "ingress.json_schema",
+            "ingress.json_schema_inline",
+            require_authored_schemas
+                && self
+                    .content_types
+                    .iter()
+                    .any(|content_type| content_type == "application/json"),
+        )?;
+        validate_schema_source(
+            self.form_schema.as_deref(),
+            self.form_schema_inline.as_ref(),
+            "ingress.form_schema",
+            "ingress.form_schema_inline",
+            require_authored_schemas
+                && self
+                    .content_types
+                    .iter()
+                    .any(|content_type| content_type == "multipart/form-data"),
+        )?;
 
         Ok(())
     }
@@ -843,6 +851,43 @@ fn is_supported_stage_handler(phase: &str, handler: &str) -> bool {
     )
 }
 
+fn decode_manifest_yaml(input: &str) -> Result<serde_json::Value> {
+    serde_yaml::from_str(input).context("failed to parse plugin manifest YAML")
+}
+
+pub(crate) fn read_request_ingress(input: &str) -> Result<serde_json::Value> {
+    let mut value = decode_manifest_yaml(input)?;
+    let manifest = value
+        .as_object_mut()
+        .context("plugin manifest must be a mapping")?;
+    let ingress = ensure_object(manifest, "ingress");
+    normalize_ingress_aliases(ingress)?;
+    let ingress = serde_json::Value::Object(std::mem::take(ingress));
+    let typed: PluginIngress = serde_path_to_error::deserialize(&ingress).map_err(|error| {
+        let path = error.path().to_string();
+        let message = match path.as_str() {
+            "json_schema" | "form_schema" => format!("ingress.{path} must be a string"),
+            "operations" => "ingress.operations must be an object".to_string(),
+            "operations.default" => INVALID_DEFAULT_OPERATION.to_string(),
+            "operations.allowed" => "ingress.operations.allowed must be an array".to_string(),
+            path if path.starts_with("operations.allowed[") => {
+                // Keep reporting an invalid default first when both are malformed.
+                let default = ingress["operations"]["default"].as_str();
+                if default.is_none_or(|name| name.trim().is_empty()) {
+                    INVALID_DEFAULT_OPERATION.to_string()
+                } else {
+                    "ingress.operations.allowed[] must be a string".to_string()
+                }
+            }
+            _ => format!("failed to parse ingress.{error}"),
+        };
+        anyhow::anyhow!(message)
+    })?;
+    // Python workflows can derive schemas for media types with no authored source.
+    typed.validate(false)?;
+    Ok(ingress)
+}
+
 fn normalize_ingress_aliases(
     ingress: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
@@ -909,10 +954,14 @@ fn normalize_ingress_aliases(
     if let Some(content_types) = ingress
         .get("content_types")
         .and_then(serde_json::Value::as_array)
-        .filter(|content_types| !content_types.is_empty())
         && !ingress.contains_key("default_content_type")
     {
-        ingress.insert("default_content_type".to_string(), content_types[0].clone());
+        // Let typed validation report an explicitly empty list.
+        let default = content_types
+            .first()
+            .cloned()
+            .unwrap_or(serde_json::Value::String(normalized_content_type));
+        ingress.insert("default_content_type".to_string(), default);
     }
     if !ingress.contains_key("operations") {
         ingress.insert(

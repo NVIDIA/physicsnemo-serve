@@ -18,6 +18,7 @@ pub mod native_readiness;
 pub mod openapi;
 pub mod plugin_registry;
 pub mod redis_ops;
+pub mod request_validation;
 pub mod run_envelope;
 pub mod state;
 

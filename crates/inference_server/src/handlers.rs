@@ -9,6 +9,9 @@ use crate::artifact_store::ArtifactStore;
 use crate::native_readiness;
 use crate::plugin_registry::{PluginReadinessReport, RegisteredPlugin};
 use crate::redis_ops::RedisService;
+use crate::request_validation::{
+    ValidationFailure, extract_request_parameters, validate_parameters,
+};
 use crate::run_envelope::{ArtifactRef, RunEnvelope, RunRequest};
 use crate::state::{AppState, CachedWorkflowContract};
 use anyhow::Context;
@@ -310,55 +313,41 @@ fn workflow_schema_error_response(details: String) -> (StatusCode, Json<Value>) 
     )
 }
 
-/// Helper to validate parameters against schema
-fn validate_parameters(
+fn validate_http_parameters(
     schema: &Value,
     parameters: &Value,
     workflow_name: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let validator = match jsonschema::options()
-        .should_validate_formats(true)
-        .build(schema)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            error!("Schema compilation error for {}: {}", workflow_name, e);
-            return Err((
+    let mut options = jsonschema::options();
+    options.should_validate_formats(true);
+    match validate_parameters(schema, parameters, &options) {
+        Ok(()) => Ok(()),
+        Err(ValidationFailure::InvalidSchema(issue)) => {
+            error!(
+                "Schema compilation error for {}: {}",
+                workflow_name, issue.message
+            );
+            Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "error": "Invalid workflow schema",
-                    "details": e.to_string()
+                    "details": issue.message
                 })),
-            ));
+            ))
         }
-    };
-
-    if let Err(e) = validator.validate(parameters) {
-        // Use iter_errors to get all validation errors
-        let errs: Vec<String> = validator
-            .iter_errors(parameters)
-            .map(|err| err.to_string())
-            .collect();
-
-        // If iter_errors returns empty but validate failed, use the main error
-        let errs = if errs.is_empty() {
-            vec![e.to_string()]
-        } else {
-            errs
-        };
-
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({
-                "error": "Parameter validation failed",
-                "validation_errors": errs,
-                "schema": schema,
-                "hint": "Check that your parameters match the required schema"
-            })),
-        ));
+        Err(ValidationFailure::InvalidRequest(issues)) => {
+            let errors: Vec<_> = issues.into_iter().map(|issue| issue.message).collect();
+            Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "Parameter validation failed",
+                    "validation_errors": errors,
+                    "schema": schema,
+                    "hint": "Check that your parameters match the required schema"
+                })),
+            ))
+        }
     }
-
-    Ok(())
 }
 
 fn extract_plugin_operation_and_parameters(
@@ -389,17 +378,7 @@ fn extract_plugin_operation_and_parameters(
         ));
     }
 
-    let parameters = if let Some(parameters) = payload.get("parameters") {
-        parameters.clone()
-    } else if let Some(obj) = payload.as_object() {
-        let mut params = obj.clone();
-        params.remove("operation");
-        Value::Object(params)
-    } else {
-        payload.clone()
-    };
-
-    Ok((operation, parameters))
+    Ok((operation, extract_request_parameters(payload)))
 }
 
 fn normalized_content_type(request: &Request) -> Option<String> {
@@ -925,7 +904,7 @@ async fn run_plugin_workflow(
         }
     };
 
-    if let Err(response) = validate_parameters(
+    if let Err(response) = validate_http_parameters(
         request_schema,
         &parsed_request.parameters,
         &plugin.manifest.metadata.id,

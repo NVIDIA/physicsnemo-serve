@@ -2732,17 +2732,15 @@ fn resolve_plugin_dirs_ignores_empty_path_segments() {
 
 #[test]
 fn resolve_plugin_dirs_accepts_comma_separated_entries() {
-    let env_provider = create_test_env(vec![("PLUGIN_DIR", "/tmp/plugins_a,/tmp/plugins_b")]);
+    let root = unique_temp_dir("resolve-comma-separated-paths");
+    let manifest = root.join(DEFAULT_PLUGIN_MANIFEST_NAME);
+    fs::write(&manifest, minimal_manifest_yaml()).expect("manifest should be written");
+    let env_value = format!("{},{}", root.display(), manifest.display());
+    let env_provider = create_test_env(vec![("PLUGIN_DIR", &env_value)]);
 
     let dirs = resolve_plugin_dirs(&env_provider);
 
-    assert_eq!(
-        dirs,
-        vec![
-            PathBuf::from("/tmp/plugins_a"),
-            PathBuf::from("/tmp/plugins_b")
-        ]
-    );
+    assert_eq!(dirs, vec![root, manifest]);
 }
 
 #[test]
@@ -2779,6 +2777,32 @@ fn discover_plugins_loads_direct_root_manifest_and_child_manifests_in_sorted_ord
             .collect::<Vec<_>>(),
         vec![root, child_a, child_b]
     );
+}
+
+#[test]
+fn discover_plugins_loads_only_the_explicit_manifest_with_a_comma_path() {
+    let root = unique_temp_dir("discover-explicit-manifest").join("my,plugin");
+    let fixture = root.join("test-fixture");
+    fs::create_dir_all(&fixture).expect("fixture directory should be created");
+    let manifest_path = root.join(DEFAULT_PLUGIN_MANIFEST_NAME);
+    fs::write(&manifest_path, manifest_yaml_with_id("demo"))
+        .expect("plugin manifest should be written");
+    fs::copy(&manifest_path, fixture.join(DEFAULT_PLUGIN_MANIFEST_NAME))
+        .expect("duplicate fixture manifest should be written");
+
+    let env_provider = create_test_env(vec![(
+        "PLUGIN_DIR",
+        manifest_path
+            .to_str()
+            .expect("manifest path should be UTF-8"),
+    )]);
+    let plugins =
+        discover_plugins_with_enabled_id(&resolve_plugin_dirs(&env_provider), Some("demo"))
+            .expect("explicit discovery should load the requested manifest");
+
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0].root_dir, root);
+    assert_eq!(plugins[0].manifest_path, manifest_path);
 }
 
 #[test]

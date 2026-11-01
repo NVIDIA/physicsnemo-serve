@@ -47,12 +47,21 @@ def detect_gpus() -> list[dict[str, Any]]:
     if not torch.cuda.is_available():
         return []
 
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    bindings = visible_devices.split(",") if visible_devices is not None else None
     gpus: list[dict[str, Any]] = []
     for device_index in range(torch.cuda.device_count()):
         props = torch.cuda.get_device_properties(device_index)
         gpus.append(
             {
                 "device_index": device_index,
+                # Torch indices are relative to the current mask. A child
+                # replaces the mask and needs the original device selector.
+                "cuda_visible_device": (
+                    bindings[device_index].strip()
+                    if bindings is not None
+                    else str(device_index)
+                ),
                 "device_name": props.name,
                 "device_uuid": (
                     f"GPU-{props.uuid}"
@@ -232,6 +241,16 @@ def build_worker_launch_specs(
             _int_value(os.environ.get("WORKERS_PER_GPU"), 1),
         )
         for gpu in gpu_inventory:
+            binding = str(gpu.get("cuda_visible_device", gpu["device_index"]))
+            gpu_env = extra_env
+            if binding.isdecimal() and "CUDA_DEVICE_ORDER" in extra_env:
+                # A numeric selector refers to the launcher's CUDA device order.
+                gpu_env = {
+                    **extra_env,
+                    "CUDA_DEVICE_ORDER": os.environ.get(
+                        "CUDA_DEVICE_ORDER", "FASTEST_FIRST"
+                    ),
+                }
             stream_name = _build_gpu_stream_name(
                 executor_class,
                 namespace,
@@ -246,11 +265,11 @@ def build_worker_launch_specs(
                         "python_executable": python_executable,
                         "argv": [python_executable, worker_script],
                         "env": {
-                            **extra_env,
+                            **gpu_env,
                             "PYTORCH_CUDA_ALLOC_CONF": extra_env.get(
                                 "PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"
                             ),
-                            "CUDA_VISIBLE_DEVICES": str(gpu["device_index"]),
+                            "CUDA_VISIBLE_DEVICES": binding,
                             "GPU_STREAM_NAME": stream_name,
                             "GPU_EXECUTOR_CLASS": executor_class,
                             "GPU_DEVICE_KIND": "gpu",

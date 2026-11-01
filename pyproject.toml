@@ -21,7 +21,7 @@ dependencies = [
     "httpx>=0.25.0",
     "requests",
     "huggingface_hub",
-    "jsonschema>=4.26.0",
+    "jsonschema[format-nongpl]>=4.26.0",
 ]
 
 [project.optional-dependencies]

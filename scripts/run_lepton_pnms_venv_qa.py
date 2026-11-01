@@ -22,7 +22,9 @@ def build_parser():
     parser.add_argument("--requirements", action="append", required=True)
     parser.add_argument("--requirements-sha256", action="append", required=True)
     parser.add_argument("--wheelhouse")
-    parser.add_argument("--tensorrt-root", default="/usr")
+    parser.add_argument(
+        "--tensorrt-root", help="Override the TensorRT root supplied by the job image"
+    )
     parser.add_argument("--tensorrt-cuda-major", choices=("12", "13"), default="13")
     parser.add_argument("--build-command-timeout", type=float, default=2400)
     return parser
@@ -52,8 +54,6 @@ def build_job_command(args, name):
         args.expected_source_sha,
         "--image-digest",
         args.image,
-        "--tensorrt-root",
-        args.tensorrt_root,
         "--tensorrt-cuda-major",
         args.tensorrt_cuda_major,
         "--command-timeout",
@@ -63,6 +63,8 @@ def build_job_command(args, name):
         runner.extend(["--requirements", path])
     for digest in args.requirements_sha256:
         runner.extend(["--requirements-sha256", digest])
+    if args.tensorrt_root:
+        runner.extend(["--tensorrt-root", args.tensorrt_root])
     if args.wheelhouse:
         runner.extend(["--wheelhouse", args.wheelhouse])
     command[command.index("--command") + 1] = shlex.join(runner)

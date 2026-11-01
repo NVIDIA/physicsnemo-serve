@@ -88,13 +88,28 @@ RUN cargo --version && rustc --version && redis-server --version \
     && rm -rf /opt/physicsnemo/native-inference
 COPY --from=source /workspace/native-inference/ /opt/physicsnemo/native-inference/
 ENV LD_LIBRARY_PATH="/opt/physicsnemo-inference/lib:/opt/hpcx/ucx/lib:/opt/hpcx/ucc/lib:${LD_LIBRARY_PATH}"
+ENV TENSORRT_ROOT=/opt/physicsnemo-tensorrt
+# The application prepends the selected TensorRT library directories. Limit
+# that prefix to TensorRT so the system libucs cannot shadow HPC-X's UCX.
+RUN set -eu; \
+    install -d "${TENSORRT_ROOT}"; \
+    ln -s /usr/include "${TENSORRT_ROOT}/include"; \
+    for library_dir in lib lib64 lib/x86_64-linux-gnu; do \
+        test -d "/usr/${library_dir}" || continue; \
+        install -d "${TENSORRT_ROOT}/${library_dir}"; \
+        find -H "/usr/${library_dir}" -maxdepth 1 \
+            \( -name 'libnvinfer*.so*' -o -name 'libnvonnxparser*.so*' -o -name 'libnvparsers*.so*' \) \
+            -exec ln -s -t "${TENSORRT_ROOT}/${library_dir}" -- {} +; \
+    done; \
+    LD_LIBRARY_PATH="${TENSORRT_ROOT}/lib:${TENSORRT_ROOT}/lib64:${TENSORRT_ROOT}/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}" \
+        python3 -c 'import torch, tensorrt'
 RUN rm -rf /opt/physicsnemo-inference \
     && cmake -S /opt/physicsnemo/native-inference/cpp-runtime -B /tmp/pnms-dual-sdk \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DCMAKE_INSTALL_PREFIX=/opt/physicsnemo-inference -DPNMIR_BUILD_TESTS=OFF \
         -DPNMIR_ENABLE_AOTI=ON -DPNMIR_ENABLE_TENSORRT=ON \
         -DPNMIR_ENABLE_TENSORRT_EXACT=OFF \
-        -DPNMIR_TENSORRT_ROOT=/usr \
+        -DPNMIR_TENSORRT_ROOT="${TENSORRT_ROOT}" \
         -DCMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES}" \
         -DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,/opt/hpcx/ucx/lib \
     && cmake --build /tmp/pnms-dual-sdk --parallel ${CMAKE_BUILD_PARALLEL_LEVEL} \
@@ -121,7 +136,7 @@ RUN python3 -m pip install --no-build-isolation /workspace/application-cli \
     && python3 /workspace/pnms --help \
     && python3 -c 'from pathlib import Path; p=Path("/opt/physicsnemo-inference/lib/cmake/PhysicsNeMoInference/PhysicsNeMoInferenceConfig.cmake"); s=p.read_text(); assert "set(PhysicsNeMoInference_aoti_FOUND ON)" in s and "set(PhysicsNeMoInference_tensorrt_FOUND ON)" in s'
 ENV SOURCE_SHA=${SOURCE_SHA} PNMS_SOURCE_SHA=${SOURCE_SHA} \
-    CUDA_VISIBLE_DEVICES=0 TENSORRT_ROOT=/usr \
+    CUDA_VISIBLE_DEVICES=0 \
     PYTHONPATH=/workspace:/workspace/scripts:/workspace/python:/usr/lib/python3/dist-packages \
     CARGO_TARGET_DIR=/tmp/pnms-service-target
 LABEL org.opencontainers.image.revision="${SOURCE_SHA}"

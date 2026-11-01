@@ -120,6 +120,7 @@ def test_one_job_success_requires_persisted_identity_and_validated_report(
     assert summary["remote_artifacts"] == "/outputs/native-inference/unit-run"
 
 
+@pytest.mark.parametrize("quoted_markers", [True, False], ids=["quoted", "raw"])
 @pytest.mark.parametrize(
     "state,wrong_identity,expected_code",
     [
@@ -129,16 +130,19 @@ def test_one_job_success_requires_persisted_identity_and_validated_report(
     ],
 )
 def test_finished_job_recovers_delayed_history_without_trusting_wrong_identity(
-    tmp_path, monkeypatch, state, wrong_identity, expected_code
+    tmp_path, monkeypatch, state, wrong_identity, expected_code, quoted_markers
 ):
     args = args_for(tmp_path, monkeypatch)
     calls, sleeps = [], []
     report = passed_report()
     if wrong_identity:
         report["run_id"] = "another-run"
+    begin, end = qa.SUMMARY_BEGIN, qa.SUMMARY_END
+    if quoted_markers:
+        begin, end = json.dumps(begin), json.dumps(end)
     history = "Fetching logs...\n" + "\n".join(
-        "2026-10-06 16:00:00.000001|" + json.dumps(line)
-        for line in [qa.SUMMARY_BEGIN, report, qa.SUMMARY_END]
+        "2026-10-06 16:00:00.000001|" + line
+        for line in [begin, json.dumps(report), end]
     )
 
     def fake(command, *, env, timeout):

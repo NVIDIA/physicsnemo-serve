@@ -268,15 +268,48 @@ def _inspect(reference, *, runner, log):
     return value[0]
 
 
-def _identity(inspected):
+def _config_from_build_history(manifest_id, metadata_path, *, runner, log):
+    metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
+    ref = metadata.get("buildx.build.ref") if isinstance(metadata, dict) else None
+    parts = ref.split("/") if isinstance(ref, str) else []
+    require(
+        len(parts) == 3 and all(parts),
+        "Docker did not provide a build record for the image configuration digest",
+    )
+    builder, _, record = parts
+    raw = _run(
+        [
+            "docker",
+            "buildx",
+            "--builder",
+            builder,
+            "history",
+            "inspect",
+            "attachment",
+            record,
+            manifest_id,
+        ],
+        runner=runner,
+        log=log,
+        text=False,
+    )
+    require(
+        "sha256:" + hashlib.sha256(raw).hexdigest() == manifest_id,
+        "Buildx manifest digest does not match the loaded image",
+    )
+    manifest = json.loads(raw)
+    config = manifest.get("config") if isinstance(manifest, dict) else None
+    return config.get("digest") if isinstance(config, dict) else None
+
+
+def _identity(inspected, metadata_path, *, runner, log):
     """Keep Docker's runnable ID distinct from the OCI configuration digest."""
     image_id = inspected["Id"]
     descriptor = inspected.get("Descriptor")
     config_digest, kind = image_id, "image-config"
     if descriptor is not None:
-        # The containerd store exposes the manifest digest as Id. BuildKit's
-        # descriptor annotation identifies its configuration without exporting
-        # model/image layers. The classic store's Id already is this digest.
+        # The containerd store exposes the manifest digest as Id. Read its
+        # configuration from the annotation or the matching raw build manifest.
         require(
             isinstance(descriptor, dict)
             and descriptor.get("digest") == image_id
@@ -287,12 +320,15 @@ def _identity(inspected):
         config_digest = (
             annotations.get("config.digest") if isinstance(annotations, dict) else None
         )
+        if config_digest is None:
+            config_digest = _config_from_build_history(
+                image_id, metadata_path, runner=runner, log=log
+            )
         kind = "oci-manifest"
     require(
         isinstance(config_digest, str)
         and re.fullmatch(r"sha256:[0-9a-f]{64}", config_digest),
-        "Docker did not expose the built image configuration digest; "
-        "rebuild with a Docker/BuildKit version that preserves config.digest metadata",
+        "Docker did not expose a valid built image configuration digest",
     )
     return {
         "image_config_digest": config_digest,
@@ -842,6 +878,7 @@ def staged_image(
             )
             result["checks"]["python_base"] = "passed"
         iid = attempt / "image-id.txt"
+        metadata_path = attempt / "build-metadata.json"
         contexts = (
             ["--build-context", "application-bundle=" + str(root / built["bundle"])]
             if native
@@ -876,6 +913,8 @@ def staged_image(
             staging,
             "--iidfile",
             str(iid),
+            "--metadata-file",
+            str(metadata_path),
             "--load",
             *contexts,
             str(context),
@@ -894,7 +933,7 @@ def staged_image(
         )
         loaded = _inspect(staging, runner=runner, log=log)
         image_id = loaded["Id"]
-        identity = _identity(loaded)
+        identity = _identity(loaded, metadata_path, runner=runner, log=log)
         require(
             build_iid in (image_id, identity["image_config_digest"]),
             "loaded release tag identity differs from build output",

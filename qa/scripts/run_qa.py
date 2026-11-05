@@ -28,6 +28,7 @@ Usage:
     python scripts/run_qa.py --service python --image-tag v0.1.20260518.0 --suite cicd
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite stress
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite cfd_e2e
+    python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite aifs2ens_e2e
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --num-proc 1
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite cicd \
         --workflows e2s-deterministic,earth2-deterministic
@@ -46,10 +47,12 @@ import signal
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 
 
 def _ensure_line_buffered() -> None:
@@ -85,6 +88,13 @@ DEFAULT_ARTIFACT_DIR = REPO_ROOT / "artifacts"
 ENDPOINT_TOKEN_LENGTH = 32
 CFD_E2E_WORKFLOW_ID = "physicsnemo-cfd-surface-benchmark"
 CFD_E2E_EXECUTOR_CLASS = "physicsnemo-cfd-gpu"
+AIFS2ENS_E2E_SUITE = "aifs2ens_e2e"
+AIFS2ENS_E2E_WORKFLOW_ID = "earth2-aifs2ens"
+AIFS2ENS_E2E_EXECUTOR_CLASS = "earth2-aifs2ens-gpu"
+AIFS2ENS_RUNTIME_CONFIG = "/app/scripts/worker_runtime_config.aifs2ens.json"
+AIFS2ENS_MOUNT_TARGET = "/outputs"
+AIFS2ENS_RESOURCE_SHAPE = "gpu.h100-sxm"
+AIFS2ENS_E2E_TEST_NAME = "test_aifs2ens_https_forecast_and_download"
 MULTIGPU_ENV_NAMES = (
     "QA_MULTIGPU_GPU_COUNT",
     "MULTIGPU_GPU_COUNT",
@@ -159,7 +169,7 @@ def determine_e2s_workflows(
 ) -> list[str]:
     """Determine which Earth2Studio workflow plugin IDs to iterate over.
 
-    Priority:
+    The Rust AIFS2ENS suite selects its one workflow. For other suites:
     1. PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID env var (single workflow, legacy mode)
     2. --workflows CLI arg (comma-separated list)
     3. For Rust publication QA: plugins selected by the publication requests
@@ -167,6 +177,9 @@ def determine_e2s_workflows(
     5. For the Rust service: full list of all known E2S plugin IDs (one deploy each)
        For the Python service: single deployment running all workflows at once
     """
+    if service == "rust" and suite == AIFS2ENS_E2E_SUITE:
+        return [AIFS2ENS_E2E_WORKFLOW_ID]
+
     env_plugin_id = os.environ.get("PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID", "").strip()
     if env_plugin_id:
         return [env_plugin_id]
@@ -279,6 +292,68 @@ def cfd_e2e_container_envs() -> list[str]:
         "E2S_EXT_CACHE=/outputs/.cache/physicsnemo-cfd",
         f"E2S_DOWNLOAD_TIMEOUT_SECS={download_timeout}",
     ]
+
+
+def _aifs2ens_relative_path(name: str, value: str) -> PurePosixPath:
+    """Validate a fixture path used under a Lepton NFS mount."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", value) or (
+        ".." in value.split("/")
+    ):
+        sys.exit(f"Error: {name} must be a relative path within the Lepton NFS mount.")
+    return PurePosixPath(value)
+
+
+def aifs2ens_e2e_container_envs() -> list[str]:
+    """Configure the release image's AIFS2ENS runtime and mounted model assets."""
+    fixture_dir = _aifs2ens_relative_path(
+        "QA_AIFS2ENS_FIXTURE_DIR", require_env("QA_AIFS2ENS_FIXTURE_DIR")
+    )
+    fixture = PurePosixPath(AIFS2ENS_MOUNT_TARGET) / fixture_dir
+    cache = PurePosixPath(AIFS2ENS_MOUNT_TARGET) / ".cache" / "aifs2ens"
+    source = os.environ.get("QA_AIFS2ENS_SOURCE", "").strip() or "ecmwf"
+    if source not in {"ecmwf", "aws", "google", "azure"}:
+        sys.exit("Error: QA_AIFS2ENS_SOURCE must be ecmwf, aws, google, or azure.")
+    return [
+        f"WORKER_RUNTIME_CONFIG={AIFS2ENS_RUNTIME_CONFIG}",
+        f"PHYSICSNEMO_SERVE_RUNTIME_ENVS_CONFIG={AIFS2ENS_RUNTIME_CONFIG}",
+        f"PHYSICSNEMO_SERVE_EXECUTOR_CLASSES={AIFS2ENS_E2E_EXECUTOR_CLASS}",
+        f"AIFS2ENS_INPUT_CONTRACT={fixture / 'qualified-input-contract.json'}",
+        f"AIFS2ENS_INVARIANTS={fixture / 'assets/invariants.npy'}",
+        f"AIFS2ENS_CHECKPOINT_DIR={fixture / 'assets/checkpoint-xet'}",
+        "AIFS2ENS_GPU_MEMORY_MB=65536",
+        "AIFS2ENS_MAX_BATCH_SIZE=2",
+        f"AIFS2ENS_SOURCE={source}",
+        f"EARTH2STUDIO_MODEL_CACHE={cache / 'models'}",
+        f"PHYSICSNEMO_SERVE_EARTH2STUDIO_DATA_CACHE_ROOT={cache / 'weather'}",
+        f"EARTH2STUDIO_DATA_CACHE={cache / 'weather'}",
+    ]
+
+
+def _aifs2ens_start_time() -> str:
+    raw = os.environ.get("QA_AIFS2ENS_START_TIME", "").strip()
+    if not raw:
+        source = os.environ.get("QA_AIFS2ENS_SOURCE", "").strip() or "ecmwf"
+        if source != "ecmwf":
+            sys.exit("Error: QA_AIFS2ENS_START_TIME is required for non-ECMWF mirrors.")
+        from aifs2ens_cycle import latest_ecmwf_cycle
+
+        try:
+            cycle = latest_ecmwf_cycle()
+        except ValueError as exc:
+            sys.exit(f"Error: {exc}")
+        raw = cycle.isoformat().replace("+00:00", "Z")
+        print(f"==> Selected available ECMWF IFS ENS cycle: {raw}", flush=True)
+        return raw
+    try:
+        cycle = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if cycle.tzinfo is None:
+            raise ValueError("missing timezone")
+        cycle = cycle.astimezone(timezone.utc)
+        if cycle.hour % 6 or cycle.minute or cycle.second or cycle.microsecond:
+            raise ValueError("not a six-hour cycle")
+    except (ValueError, OverflowError):
+        sys.exit("Error: QA_AIFS2ENS_START_TIME must select a six-hour UTC cycle.")
+    return cycle.isoformat().replace("+00:00", "Z")
 
 
 def multigpu_env_requested() -> bool:
@@ -868,6 +943,8 @@ def deploy(
     endpoint_name: str | None = None,
     nfs_path: str,
     container_envs: list[str] | None = None,
+    resource_shape: str | None = None,
+    mount_target: str | None = None,
 ) -> tuple[str, str]:
     """Run deploy-to-lepton.sh --skip-build --skip-push.
 
@@ -888,6 +965,10 @@ def deploy(
     ]
     if endpoint_name:
         cmd += ["--endpoint-name", endpoint_name]
+    if resource_shape:
+        cmd += ["--resource-shape", resource_shape]
+    if mount_target:
+        cmd += ["--mount-target", mount_target]
     for env_pair in container_envs or []:
         cmd += ["--env", env_pair]
 
@@ -964,10 +1045,13 @@ def run_pytest(
         service,
         "-v",
     ]
+    junit_path = None
     if artifact_dir is not None:
         results_dir = artifact_dir / "pytest-results"
         results_dir.mkdir(parents=True, exist_ok=True)
         timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        if suite == AIFS2ENS_E2E_SUITE:
+            timestamp += f"-{time.time_ns()}"
         workflow_slug = os.environ.get(
             "PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID", ""
         ).strip()
@@ -993,7 +1077,31 @@ def run_pytest(
     if extra_env:
         env.update(extra_env)
     result = subprocess.run(cmd, cwd=str(INFERENCE_DIR), env=env)
+    if (
+        result.returncode == 0
+        and suite == AIFS2ENS_E2E_SUITE
+        and not _aifs2ens_test_passed(junit_path)
+    ):
+        print(f"Error: JUnit does not show a pass for {AIFS2ENS_E2E_TEST_NAME}.")
+        return 1
     return result.returncode
+
+
+def _aifs2ens_test_passed(junit_path: Path | None) -> bool:
+    if junit_path is None:
+        return False
+    try:
+        cases = [
+            case
+            for case in ET.parse(junit_path).iter("testcase")
+            if case.get("name") == AIFS2ENS_E2E_TEST_NAME
+            and case.get("classname", "").split(".")[-1] == "test_aifs2ens_e2e"
+        ]
+    except (OSError, ET.ParseError):
+        return False
+    return len(cases) == 1 and all(
+        cases[0].find(outcome) is None for outcome in ("skipped", "failure", "error")
+    )
 
 
 _atexit_endpoint_name: dict[str, str | None] = {"name": None}
@@ -1030,6 +1138,15 @@ def run_one_workflow(
 
     is_single_deploy = workflow_id == WORKFLOW_ALL
     deploy_container_envs = list(container_envs or [])
+    deploy_options = {}
+    aifs2ens_cycle = None
+    if suite == AIFS2ENS_E2E_SUITE:
+        deploy_container_envs.extend(aifs2ens_e2e_container_envs())
+        aifs2ens_cycle = _aifs2ens_start_time()
+        deploy_options = {
+            "resource_shape": AIFS2ENS_RESOURCE_SHAPE,
+            "mount_target": AIFS2ENS_MOUNT_TARGET,
+        }
     deploy_container_envs.extend(
         parallel_batch_qa_container_envs(
             service=service,
@@ -1075,6 +1192,7 @@ def run_one_workflow(
                 endpoint_name=endpoint_name,
                 nfs_path=nfs_path,
                 container_envs=deploy_container_envs,
+                **deploy_options,
             )
         except SystemExit:
             print(
@@ -1140,6 +1258,15 @@ def run_one_workflow(
                 "QA_CFD_E2E_POLL_SECS": os.environ.get("QA_CFD_E2E_POLL_SECS", "20"),
                 "QA_CFD_E2E_SUBMIT_TIMEOUT_SECS": os.environ.get(
                     "QA_CFD_E2E_SUBMIT_TIMEOUT_SECS", "300"
+                ),
+            }
+        elif aifs2ens_cycle is not None:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            pytest_extra_env = {
+                "QA_AIFS2ENS_E2E_ENABLED": "1",
+                "QA_AIFS2ENS_START_TIME": aifs2ens_cycle,
+                "QA_AIFS2ENS_ARTIFACT_DIR": tempfile.mkdtemp(
+                    prefix="aifs2ens-e2e-", dir=artifact_dir
                 ),
             }
         old_env = os.environ.copy()
@@ -1220,13 +1347,15 @@ def main():
             "stress",
             "publication",
             "cfd_e2e",
+            AIFS2ENS_E2E_SUITE,
             "full",
         ],
         default="smoke",
         help=(
             "Test suite to run (pytest marker). 'publication' runs live "
             "object-store sync tests; 'cfd_e2e' runs the opt-in live "
-            "PhysicsNeMo-CFD test; 'full' runs without a marker filter."
+            "PhysicsNeMo-CFD test; 'aifs2ens_e2e' runs the opt-in live "
+            "AIFS2ENS H100 test; 'full' runs without a marker filter."
         ),
     )
     parser.add_argument(
@@ -1318,11 +1447,21 @@ def main():
         sys.exit("Error: --endpoint-log-interval must be greater than 0")
     if args.post_health_wait_secs < 0:
         sys.exit("Error: --post-health-wait-secs must be 0 or greater")
-    if args.suite == "cfd_e2e":
+    if args.suite in {"cfd_e2e", AIFS2ENS_E2E_SUITE}:
         if args.service != "rust":
-            sys.exit("Error: --suite cfd_e2e only supports --service rust.")
+            sys.exit(f"Error: --suite {args.suite} only supports --service rust.")
         if args.num_proc not in {0, 1}:
-            sys.exit("Error: --suite cfd_e2e requires --num-proc 0 or 1.")
+            sys.exit(f"Error: --suite {args.suite} requires --num-proc 0 or 1.")
+    if args.suite == AIFS2ENS_E2E_SUITE:
+        for selection in (
+            args.workflows,
+            _env_value("PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID"),
+        ):
+            if selection and selection.strip() != AIFS2ENS_E2E_WORKFLOW_ID:
+                sys.exit(
+                    f"Error: --suite {args.suite} must run only {AIFS2ENS_E2E_WORKFLOW_ID!r}."
+                )
+        _aifs2ens_relative_path("--lustre-dir", args.lustre_dir)
 
     _deploy_cfg = load_deploy_config()
     workspace_id = os.environ.get("LEPTON_WORKSPACE_ID", "").strip() or _deploy_cfg.get(

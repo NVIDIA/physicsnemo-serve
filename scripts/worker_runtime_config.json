@@ -189,6 +189,23 @@
         ]
       }
     },
+    "earth2-aifs2ens-gpu": {
+      "python_executable": "/opt/aifs2ens-venv/bin/python",
+      "env": {
+        "TRITON_PTXAS_PATH": "/usr/local/cuda/bin/ptxas",
+        "CPATH": "/usr/local/cuda/include"
+      },
+      "launch": {
+        "enabled": false,
+        "device_kind": "gpu",
+        "workers_per_device": 1,
+        "tags": [
+          "earth2",
+          "aifs2ens",
+          "gpu"
+        ]
+      }
+    },
     "physicsnemo-cfd-gpu": {
       "python_executable": "/opt/physicsnemo-cfd-venv/bin/python",
       "env": {

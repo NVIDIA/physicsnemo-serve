@@ -62,6 +62,8 @@ jobs:
         run: |
           docker buildx build \
             -f Dockerfile.physicsnemo-serve.scicomp-rust-slim \
+            --build-arg PHYSICSNEMO_SERVE_BUILD_AIFS2ENS=1 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --build-arg PHYSICSNEMO_SERVE_RUNTIME_BASE_IMAGE=${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_RUNTIME_BASE_IMAGE }}:${{ env.RUNTIME_BASE_TAG }} \
             -t ${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}:${{ steps.tag.outputs.tag }} \
             --push \

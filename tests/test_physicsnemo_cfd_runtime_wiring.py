@@ -49,7 +49,10 @@ def test_cfd_image_uses_pinned_isolated_runtime_and_packages_plugins() -> None:
     assert "ARG PHYSICSNEMO_CFD_TORCH_VERSION=2.10.0+cu128" in dockerfile
     assert "ARG PHYSICSNEMO_CFD_TORCH_SCATTER_VERSION=2.1.2+pt210cu128" in dockerfile
     assert 'python3.12 -m venv "$PHYSICSNEMO_CFD_VENV"' in dockerfile
-    assert "python3.12 -m venv --system-site-packages" not in dockerfile
+    assert (
+        'python3.12 -m venv --system-site-packages "$PHYSICSNEMO_CFD_VENV"'
+        not in dockerfile
+    )
     assert "CFD uses cu128 intentionally" in dockerfile
     assert 'env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE"' in dockerfile
     assert "--index-url https://download.pytorch.org/whl/cu128" in dockerfile

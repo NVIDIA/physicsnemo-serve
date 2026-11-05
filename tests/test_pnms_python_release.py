@@ -581,6 +581,49 @@ def test_python_release_retains_existing_selected_runtime_and_pipeline_tuning():
     )
 
 
+@pytest.mark.parametrize("has_base_config", [True, False])
+def test_image_prepare_honors_aifs2ens_prepare_timeout(tmp_path, has_base_config):
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    manifest_path = ROOT / "plugins/earth2-aifs2ens/plugin.yaml"
+    (plugin / "plugin.yaml").write_text(manifest_path.read_text())
+    base = json.loads((ROOT / "scripts/worker_runtime_config.json").read_text())
+    if not has_base_config:
+        base["roles"]["prepare"]["config"] = None
+    base_path = tmp_path / "base-runtime.json"
+    write_json(base_path, base)
+
+    prepare(root=tmp_path, scripts=ROOT / "scripts", base_config=base_path)
+
+    roles = json.loads((tmp_path / "worker_runtime_config.json").read_text())["roles"]
+    assert roles["prepare"]["config"] == {
+        **(base["roles"]["prepare"]["config"] or {}),
+        "hook_timeout_secs": 7200,
+    }
+    assert "postprocess" not in roles
+
+
+def test_image_prepare_preserves_base_timeout_for_unset_hook(tmp_path):
+    legacy = legacy_module(ROOT, "plugin_dev")
+    plugin = tmp_path / "plugin"
+    legacy.init_plugin(plugin, pipeline_profile="postprocess")
+    manifest_path = plugin / "plugin.yaml"
+    authored = yaml.safe_load(manifest_path.read_text())
+    authored["runtime"]["hook_timeout_seconds"] = {"postprocess": 1800}
+    manifest_path.write_text(yaml.safe_dump(authored))
+    base_path = ROOT / "scripts/worker_runtime_config.json"
+    base = json.loads(base_path.read_text())
+
+    launch = prepare(root=tmp_path, scripts=ROOT / "scripts", base_config=base_path)
+
+    roles = launch["runtime_config"]["roles"]
+    assert roles["prepare"]["config"] == base["roles"]["prepare"]["config"]
+    assert roles["postprocess"]["config"] == {
+        **base["roles"]["postprocess"]["config"],
+        "hook_timeout_secs": 1800,
+    }
+
+
 @pytest.mark.parametrize("launch", [{}, {"launch": None}])
 def test_python_release_retains_phase_only_runtime(launch):
     legacy = legacy_module(ROOT, "plugin_dev")

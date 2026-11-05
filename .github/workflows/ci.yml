@@ -141,7 +141,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
         # Backend compilation checks run in inference-cpu with CMake installed.
         run: >-
-          uv run pytest tests python/e2s_tools qa/scripts/test_rust_io_benchmark.py
+          uv run --frozen --extra qa pytest tests python/e2s_tools qa/scripts/test_rust_io_benchmark.py
           --ignore=tests/test_native_image_backends.py -v
 
   inference-cpu:

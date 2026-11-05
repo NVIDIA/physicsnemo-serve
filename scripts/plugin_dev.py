@@ -38,6 +38,7 @@ if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
 from pipeline_runtime_config import (  # noqa: E402
+    apply_hook_timeouts,
     build_runtime_config,
     direct_execute_stages,
     restore_timestamp_queues,
@@ -83,6 +84,7 @@ INIT_RUNTIME_PROFILES = (
 INIT_PHASE_NAMES = ("prepare", "postprocess", "readiness")
 ENV_RUNTIME_CONFIG = "PHYSICSNEMO_SERVE_RUNTIME_ENVS_CONFIG"
 ENV_OUTPUT_PUBLICATION_CONFIG_JSON = "PHYSICSNEMO_SERVE_OUTPUT_PUBLICATION_CONFIG_JSON"
+DEFAULT_WORKER_REGISTRATION_TIMEOUT_SECONDS = 10
 
 
 def main() -> int:
@@ -1208,6 +1210,15 @@ def build_run_local_plan(
         raise ValueError(
             "Native execution requires the packaged native-worker deployment"
         )
+    run_local = (manifest.get("developer") or {}).get("run_local") or {}
+    registration_timeout = run_local.get(
+        "worker_registration_timeout_seconds",
+        DEFAULT_WORKER_REGISTRATION_TIMEOUT_SECONDS,
+    )
+    if type(registration_timeout) is not int or registration_timeout <= 0:
+        raise ValueError(
+            "developer.run_local.worker_registration_timeout_seconds must be a positive integer"
+        )
     manifest["pipeline"]["stages"] = restore_timestamp_queues(
         _pipeline_stages(manifest), plugin_root / "plugin.yaml"
     )
@@ -1271,6 +1282,9 @@ def build_run_local_plan(
             else None
         ),
         use_prefetch=os.environ.get("USE_PREFETCH", "").lower() not in ("false", "0"),
+    )
+    apply_hook_timeouts(
+        runtime_config["roles"], manifest["runtime"].get("hook_timeout_seconds")
     )
     runtime_config_path = workspace_root / "runtime_config.json"
     runtime_config_path.write_text(
@@ -1409,6 +1423,7 @@ def build_run_local_plan(
         if execute_registration_streams
         else None,
         "execute_registration_streams": execute_registration_streams,
+        "worker_registration_timeout_seconds": registration_timeout,
     }
 
 
@@ -1639,6 +1654,9 @@ def plan_to_json(plan: dict[str, Any]) -> dict[str, Any]:
         "execute_registration_streams": list(
             plan.get("execute_registration_streams") or []
         ),
+        "worker_registration_timeout_seconds": plan[
+            "worker_registration_timeout_seconds"
+        ],
     }
 
 
@@ -1862,9 +1880,13 @@ def run_local_stack(plan: dict[str, Any]) -> None:
         else:
             execute_stream = str(plan.get("execute_registration_stream") or "").strip()
             streams_to_wait_for = [execute_stream] if execute_stream else []
+        registration_timeout = plan.get(
+            "worker_registration_timeout_seconds",
+            DEFAULT_WORKER_REGISTRATION_TIMEOUT_SECONDS,
+        )
         for execute_stream in streams_to_wait_for:
             _wait_for_worker_registration(
-                plan["redis_url"], execute_stream, timeout_secs=10
+                plan["redis_url"], execute_stream, timeout_secs=registration_timeout
             )
         time.sleep(1.2)
 
@@ -2347,6 +2369,33 @@ def _derive_run_local_execute_worker_profiles(
     *,
     admitted_request: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    declared = (
+        manifest.get("developer", {})
+        .get("run_local", {})
+        .get("execute_worker_profiles")
+    )
+    if declared is not None:
+        if not isinstance(declared, list) or not declared:
+            raise ValueError(
+                "developer.run_local.execute_worker_profiles must be a non-empty array"
+            )
+        profiles = []
+        for profile in declared:
+            if (
+                not isinstance(profile, dict)
+                or not str(profile.get("executor_class") or "").strip()
+                or profile.get("device_kind") not in {"cpu", "gpu"}
+                or type(profile.get("memory_mb")) is not int
+                or profile["memory_mb"] <= 0
+            ):
+                raise ValueError(
+                    "declared execute worker profiles need executor_class, device_kind, and positive memory_mb"
+                )
+            profiles.append(_normalize_run_local_execute_worker_profile(profile))
+        # A prepare hook may download data. Explicit launch profiles allow
+        # planning without invoking that hook or requiring its data assets.
+        return _merge_run_local_execute_worker_profiles(profiles)
+
     probe_payloads = _build_run_local_profile_probe_payloads(
         plugin_root, manifest, admitted_request=admitted_request
     )

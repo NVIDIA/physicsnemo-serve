@@ -50,6 +50,15 @@ pytest -n 2
 - `deterministic_workflow`
 - `diagnostic_workflow`
 
+## AIFS2ENS E2E
+
+Lepton QA runs the Rust `aifs2ens_e2e` suite after a shared release image is
+published and when requested with `/lepton-all`. The suite deploys that image
+by digest on one H100, submits a two-member forecast, and checks the downloaded
+Zarr output. Manual dispatch can run the suite by itself. See the
+[release QA instructions](../plugins/earth2-aifs2ens/README.md#production-release-qa)
+for the runner command, pinned assets and forecast cycle selection.
+
 ## PhysicsNeMo-CFD E2E
 
 The Rust-only `cfd_e2e` suite is explicit opt-in and excluded from normal QA.

@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT = REPO_ROOT / "scripts" / "entrypoint.sh"
 
@@ -102,6 +104,77 @@ def test_entrypoint_python_deployment_preserves_existing_launcher(tmp_path):
     assert "[program:runtime-env-launcher]" in config
     assert "[program:native-worker]" not in config
     assert 'WORKER_SCRIPT="/app/scripts/inference_worker.py"' in config
+
+
+def test_aifs2ens_server_wrapper_waits_for_gpu_warmup(tmp_path):
+    source = ENTRYPOINT.read_text(encoding="utf-8")
+    wrapper = source.split("<< 'AIFS2ENS_WRAPPER'\n", 1)[1].split(
+        "\nAIFS2ENS_WRAPPER", 1
+    )[0]
+    wrapper_path = tmp_path / "aifs2ens-server-wrapper.sh"
+    wrapper_path.write_text(wrapper)
+    marker = tmp_path / "warmed"
+    started = tmp_path / "server-started"
+    sleep = tmp_path / "sleep"
+    sleep.write_text(
+        '#!/bin/sh\ntest ! -e "$SERVER_STARTED" || exit 1\n'
+        'touch "$AIFS2ENS_QA_WARMUP_MARKER"\n'
+    )
+    sleep.chmod(0o755)
+
+    subprocess.run(
+        ["bash", str(wrapper_path), "touch", str(started)],
+        env={
+            **os.environ,
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "AIFS2ENS_QA_WARMUP_MARKER": str(marker),
+            "SERVER_STARTED": str(started),
+        },
+        timeout=5,
+        check=True,
+    )
+    assert marker.is_file()
+    assert started.is_file()
+
+
+@pytest.mark.parametrize("fetch_checkpoint", ["0", "1"])
+def test_aifs2ens_entrypoint_prepares_checkpoint_cache_before_supervisor(
+    tmp_path, fetch_checkpoint
+):
+    checkpoint_dir = tmp_path / "model cache" / "checkpoint-xet"
+    source = ENTRYPOINT.read_text(encoding="utf-8").rsplit('\nmain "$@"', 1)[0]
+    script = (
+        source
+        + """
+start_redis() { :; }
+generate_supervisord_config() { :; }
+supervisord() {
+    if [[ -d "$AIFS2ENS_CHECKPOINT_DIR" ]]; then
+        echo "checkpoint directory is ready"
+    fi
+}
+main
+"""
+    )
+    result = subprocess.run(
+        ["bash"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=5,
+        env={
+            **os.environ,
+            "HEALTH_STUB_ENABLED": "false",
+            "PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID": "earth2-aifs2ens",
+            "AIFS2ENS_CHECKPOINT_DIR": str(checkpoint_dir),
+            "AIFS2ENS_FETCH_CHECKPOINT": fetch_checkpoint,
+            "AIFS2ENS_QA_WARMUP_MARKER": "",
+        },
+    )
+    assert ("checkpoint directory is ready" in result.stdout) == (
+        fetch_checkpoint == "1"
+    )
 
 
 def _run_scheduler_wrapper(tmp_path: Path, *, native: bool, registered: bool):

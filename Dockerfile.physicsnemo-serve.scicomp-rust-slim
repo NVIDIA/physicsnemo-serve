@@ -226,6 +226,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         -p worker-runtime && \
     if [ "$SCCACHE_DISABLE" != "1" ]; then sccache --show-stats; fi
 
+# Release builds replace this empty stage with the qualified AIFS2ENS fixture context.
+FROM scratch AS aifs2ens-fixtures
+
 # =============================================================================
 # Stage 4: Runtime - Org-scoped PyTorch mirror + CUDA
 # =============================================================================
@@ -241,9 +244,11 @@ ARG PHYSICSNEMO_CFD_TORCHVISION_VERSION=0.25.0+cu128
 ARG PHYSICSNEMO_CFD_TORCH_SCATTER_VERSION=2.1.2+pt210cu128
 ARG PHYSICSNEMO_NUMPY_VERSION=2.2.6
 ARG PHYSICSNEMO_SCIPY_VERSION=1.18.0
+ARG PHYSICSNEMO_SERVE_BUILD_AIFS2ENS=0
 
 ENV PHYSICSNEMO_CFD_VENV=/opt/physicsnemo-cfd-venv \
-    PHYSICSNEMO_CFD_PYTHON_EXECUTABLE=/opt/physicsnemo-cfd-venv/bin/python
+    PHYSICSNEMO_CFD_PYTHON_EXECUTABLE=/opt/physicsnemo-cfd-venv/bin/python \
+    PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE=/opt/aifs2ens-venv/bin/python
 
 # The runtime base image owns the Python venv contract.
 RUN test -x "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE"
@@ -366,12 +371,50 @@ for package, module in (
     assert importlib.util.find_spec(module) is not None
 PY
 
+# The release pipeline enables AIFS2ENS on its qualified NGC base.
+# Custom runtime bases can continue building without the NGC-only stack.
+RUN --mount=type=bind,source=qa/plugins/earth2-aifs2ens/h100-runtime-additions.lock,target=/tmp/aifs2ens-runtime-additions.lock <<'SH'
+set -e
+case "$PHYSICSNEMO_SERVE_BUILD_AIFS2ENS" in
+    0) exit 0 ;;
+    1) ;;
+    *) echo "PHYSICSNEMO_SERVE_BUILD_AIFS2ENS must be 0 or 1" >&2; exit 1 ;;
+esac
+python3.12 -m venv --system-site-packages /opt/aifs2ens-venv
+env -u PIP_CONSTRAINT "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+    pyyaml==6.0.3 pydantic==2.12.5 redis==7.2.0 hiredis==3.3.0 \
+    aiofiles==25.1.0 httpx==0.28.1 huggingface-hub==1.4.1 jsonschema==4.26.0
+env -u PIP_CONSTRAINT "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -m pip install \
+    --no-cache-dir --no-deps -r /tmp/aifs2ens-runtime-additions.lock
+
+"$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" - <<'PY'
+import json
+from importlib.metadata import distribution, version
+
+import torch
+import flash_attn
+from earth2studio.models.px import AIFS2ENS
+
+source = json.loads(distribution("earth2studio").read_text("direct_url.json"))
+assert source["vcs_info"]["commit_id"] == "f8af4030cfd43ec79bf4c0cf6c23463a87bfef97", source
+assert version("anemoi-models") == "0.11.2"
+assert torch.__version__ == "2.10.0a0+a36e1d39eb.nv26.01.42222806", torch.__version__
+assert torch.version.cuda == "13.1", torch.version.cuda
+assert version("flash-attn") == "2.7.4.post1+nv26.1.42222806", flash_attn.__version__
+assert AIFS2ENS.__name__ == "AIFS2ENS"
+PY
+SH
+
 # Copy local Python wheels after the third-party dependency layers so wheel
 # changes do not force a rebuild of torch-harmonics and Earth2Studio extras.
 COPY --from=builder /src/target/wheels/*.whl /tmp/wheels/
 RUN "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -m pip install --no-cache-dir /tmp/wheels/*.whl \
     && env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install --no-cache-dir /tmp/wheels/*.whl \
     && "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -c "import scicomp_rq" \
+    && if [ "$PHYSICSNEMO_SERVE_BUILD_AIFS2ENS" = "1" ]; then \
+        "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -m pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
+        && "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -c "import e2s_zarr_io, scicomp_rq"; \
+    fi \
     && mkdir -p /app/bin /app/config /app/plugins /outputs/.cache/physicsnemo-cfd/models
 
 # Copy Rust binaries after the heavy Python dependency layers so binary-only
@@ -415,6 +458,17 @@ COPY python/batch_runtime.py /app/python/batch_runtime.py
 COPY scripts /app/scripts
 # Keep an explicit copy of runtime role config for clarity.
 COPY scripts/worker_runtime_config.json /app/scripts/worker_runtime_config.json
+RUN --mount=type=bind,source=plugins/earth2-aifs2ens,target=/tmp/aifs2ens-plugin \
+    if [ "$PHYSICSNEMO_SERVE_BUILD_AIFS2ENS" = "1" ]; then \
+        cp -a /tmp/aifs2ens-plugin /app/plugins/earth2-aifs2ens \
+        && "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" /app/scripts/build_aifs2ens_runtime_config.py \
+            /app/scripts/worker_runtime_config.json \
+            /app/plugins/earth2-aifs2ens/plugin.yaml \
+            /app/scripts/worker_runtime_config.aifs2ens.json; \
+    fi
+
+# Keep the archived input contract and invariants separate from writable outputs.
+COPY --from=aifs2ens-fixtures / /opt/aifs2ens-fixture/
 
 # Keep legacy start.sh for backward compatibility (simple mode without supervisor)
 RUN <<'EOF'

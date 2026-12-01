@@ -111,12 +111,12 @@ class TensorRTPayloadFixture:
             [{"name": "output", "dtype": "float32", "shape": [4]}],
         )
 
-    def build(self, **kwargs):
+    def build(self, *, capability=(9, 0), **kwargs):
         cuda = SimpleNamespace(
             is_available=lambda: True,
             device_count=lambda: 2,
             set_device=mock.Mock(),
-            get_device_capability=lambda index: (9, 0),
+            get_device_capability=lambda index: capability,
             get_device_name=lambda index: "test GPU",
         )
         with (

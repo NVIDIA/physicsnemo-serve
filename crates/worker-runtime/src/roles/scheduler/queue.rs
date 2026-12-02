@@ -354,6 +354,7 @@ mod tests {
         ResourceAvailabilityView::for_tests(
             vec![ResourceInfo {
                 resource_id: 0,
+                device_uuid: None,
                 stream_name: "execute.python.gpu.demo".to_string(),
                 total_memory_mb: 16_000,
                 used_memory_mb: 15_000,

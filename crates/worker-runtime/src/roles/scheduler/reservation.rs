@@ -25,6 +25,7 @@ use super::{SchedulePayload, ScheduleResourceProfile};
 pub struct ReservedResource {
     pub stream_name: String,
     pub resource_id: u32,
+    pub device_uuid: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +426,7 @@ impl ResourceReservationTable {
             selected_gpu_ids.push(ReservedResource {
                 stream_name: candidate.stream_name.clone(),
                 resource_id,
+                device_uuid: candidate.device_uuid.clone(),
             });
             info!(
                 run_id = %payload.run_id,
@@ -886,6 +888,7 @@ mod tests {
     ) -> ResourceInfo {
         ResourceInfo {
             resource_id: gpu_id,
+            device_uuid: None,
             stream_name: stream_name.to_string(),
             total_memory_mb,
             used_memory_mb,
@@ -907,6 +910,7 @@ mod tests {
     ) -> ResourceInfo {
         ResourceInfo {
             resource_id: gpu_id,
+            device_uuid: None,
             stream_name: stream_name.to_string(),
             total_memory_mb,
             used_memory_mb,
@@ -936,6 +940,7 @@ mod tests {
             vec![ReservedResource {
                 stream_name: "gpu:0".to_string(),
                 resource_id: 0,
+                device_uuid: None,
             }],
             "round-robin should start with the lowest resource id"
         );
@@ -1134,6 +1139,7 @@ mod tests {
             vec![ReservedResource {
                 stream_name: "execute.python.gpu.demo".to_string(),
                 resource_id: 0,
+                device_uuid: None,
             }]
         );
     }
@@ -1181,6 +1187,7 @@ mod tests {
             vec![ReservedResource {
                 stream_name: "execute.python.gpu.demo-b".to_string(),
                 resource_id: 1,
+                device_uuid: None,
             }]
         );
     }
@@ -1359,6 +1366,7 @@ mod tests {
             vec![ReservedResource {
                 stream_name: "execute.python.gpu.demo".to_string(),
                 resource_id: 0,
+                device_uuid: None,
             }]
         );
     }
@@ -1584,6 +1592,7 @@ mod tests {
             vec![ReservedResource {
                 stream_name: "execute.python.gpu.demo".to_string(),
                 resource_id: 1,
+                device_uuid: None,
             }]
         );
         assert_eq!(msg.gpus_required, 1);
@@ -1860,6 +1869,7 @@ mod tests {
             vec![ReservedResource {
                 stream_name: "gpu:0".to_string(),
                 resource_id: 0,
+                device_uuid: None,
             }]
         );
     }

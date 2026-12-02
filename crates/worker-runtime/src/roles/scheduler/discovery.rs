@@ -26,7 +26,10 @@ const WARMUP_STATUS_NOT_STARTED: &str = "not_started";
 /// Runtime resource inventory used by scheduler reservation logic.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResourceInfo {
+    /// Scheduler-local NVML index used for reservation accounting.
     pub resource_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_uuid: Option<String>,
     pub stream_name: String,
     pub total_memory_mb: u64,
     pub used_memory_mb: u64,
@@ -63,6 +66,10 @@ fn default_registry_device_kind() -> String {
 struct RegistryWorkerMetadata {
     stream: String,
     device_index: u32,
+    #[serde(default)]
+    device_uuid: Option<String>,
+    #[serde(default)]
+    physical_device_kind: Option<String>,
     #[serde(default = "default_registry_device_kind")]
     device_kind: String,
     #[serde(default)]
@@ -101,7 +108,24 @@ struct RegistryModelCacheWarmup {
     status: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RegistryDevice<'a> {
+    VerifiedUuid(&'a str),
+    LegacyIndex(u32),
+}
+
 impl RegistryWorkerMetadata {
+    fn device(&self) -> Option<RegistryDevice<'_>> {
+        // Native GPU admission verified this UUID against the selected CUDA device.
+        if self.physical_device_kind.as_deref() == Some("gpu") {
+            self.device_uuid
+                .as_deref()
+                .map(RegistryDevice::VerifiedUuid)
+        } else {
+            Some(RegistryDevice::LegacyIndex(self.device_index))
+        }
+    }
+
     fn is_discoverable_gpu(&self) -> bool {
         (self.status.eq_ignore_ascii_case(WORKER_STATUS_AVAILABLE)
             || self.status.eq_ignore_ascii_case(WORKER_STATUS_WARMING))
@@ -291,10 +315,15 @@ async fn discover_local_gpus() -> Result<Vec<ResourceInfo>> {
             .memory_info()
             .map_err(|e| anyhow!("failed to query memory for device {index}: {e}"))?;
 
+        let uuid = device
+            .uuid()
+            .map_err(|e| anyhow!("failed to query UUID for device {index}: {e}"))?;
+
         let total_mb = mem_info.total / (1024 * 1024);
         let used_mb = mem_info.used / (1024 * 1024);
         gpus.push(ResourceInfo {
             resource_id: index,
+            device_uuid: Some(uuid),
             stream_name: build_gpu_stream_name(index),
             total_memory_mb: total_mb,
             used_memory_mb: used_mb,
@@ -387,20 +416,24 @@ fn find_schedulable_gpus(
     local_gpus: Vec<ResourceInfo>,
     registry_workers: Vec<RegistryWorkerMetadata>,
 ) -> Vec<ResourceInfo> {
-    let mut registry_workers_by_device: HashMap<u32, RegistryWorkerMetadata> = HashMap::new();
-    for worker in registry_workers {
-        match registry_workers_by_device.entry(worker.device_index) {
+    let mut registry_workers_by_device = HashMap::new();
+    for worker in &registry_workers {
+        let Some(device) = worker.device() else {
+            warn!(stream = %worker.stream, "GPU registry worker is missing its verified UUID");
+            continue;
+        };
+        match registry_workers_by_device.entry(device) {
             Entry::Vacant(entry) => {
                 entry.insert(worker);
             }
             Entry::Occupied(existing) => {
                 warn!(
-                    resource_id = worker.device_index,
+                    ?device,
                     existing_stream = %existing.get().stream,
                     duplicate_stream = %worker.stream,
                     existing_executor_class = ?existing.get().executor_class,
                     duplicate_executor_class = ?worker.executor_class,
-                    "duplicate GPU registry worker discovered for device_index; keeping first entry"
+                    "duplicate GPU registry worker discovered for device; keeping first entry"
                 );
             }
         }
@@ -418,7 +451,15 @@ fn find_schedulable_gpus(
             continue;
         }
 
-        let Some(worker) = registry_workers_by_device.get(&local_gpu.resource_id) else {
+        // Prefer a verified UUID over a legacy index claim on the same GPU.
+        let verified_worker = local_gpu
+            .device_uuid
+            .as_deref()
+            .and_then(|uuid| registry_workers_by_device.get(&RegistryDevice::VerifiedUuid(uuid)));
+        let worker = verified_worker.or_else(|| {
+            registry_workers_by_device.get(&RegistryDevice::LegacyIndex(local_gpu.resource_id))
+        });
+        let Some(worker) = worker else {
             debug!(
                 resource_id = local_gpu.resource_id,
                 local_stream = %local_gpu.stream_name,
@@ -428,7 +469,8 @@ fn find_schedulable_gpus(
         };
 
         discovered.push(ResourceInfo {
-            resource_id: worker.device_index,
+            resource_id: local_gpu.resource_id,
+            device_uuid: verified_worker.and_then(|worker| worker.device_uuid.clone()),
             stream_name: worker.stream.clone(),
             total_memory_mb: local_gpu.total_memory_mb,
             used_memory_mb: local_gpu.used_memory_mb,
@@ -537,6 +579,7 @@ mod tests {
     fn usable_memory_mb_respects_custom_limit() {
         let gpu = ResourceInfo {
             resource_id: 0,
+            device_uuid: None,
             stream_name: "gpu:0".to_string(),
             total_memory_mb: 10_000,
             used_memory_mb: 0,
@@ -558,6 +601,7 @@ mod tests {
     fn available_memory_mb_subtracts_used() {
         let gpu = ResourceInfo {
             resource_id: 0,
+            device_uuid: None,
             stream_name: "gpu:0".to_string(),
             total_memory_mb: 10_000,
             used_memory_mb: 3_000,
@@ -711,6 +755,7 @@ mod tests {
             vec![
                 ResourceInfo {
                     resource_id: 0,
+                    device_uuid: None,
                     stream_name: "local-gpu-0".to_string(),
                     total_memory_mb: 80_000,
                     used_memory_mb: 12_000,
@@ -722,6 +767,7 @@ mod tests {
                 },
                 ResourceInfo {
                     resource_id: 1,
+                    device_uuid: None,
                     stream_name: "local-gpu-1".to_string(),
                     total_memory_mb: 64_000,
                     used_memory_mb: 4_000,
@@ -736,6 +782,8 @@ mod tests {
                 RegistryWorkerMetadata {
                     stream: "execute.python.gpu.demo:gpu:local:0".to_string(),
                     device_index: 0,
+                    device_uuid: None,
+                    physical_device_kind: None,
                     device_kind: "gpu".to_string(),
                     executor_class: Some("python.gpu.demo".to_string()),
                     tags: vec!["demo".to_string()],
@@ -753,6 +801,8 @@ mod tests {
                 RegistryWorkerMetadata {
                     stream: "execute.python.gpu.demo:gpu:local:2".to_string(),
                     device_index: 2,
+                    device_uuid: None,
+                    physical_device_kind: None,
                     device_kind: "gpu".to_string(),
                     executor_class: Some("python.gpu.demo".to_string()),
                     tags: vec!["demo".to_string()],
@@ -778,12 +828,48 @@ mod tests {
     }
 
     #[test]
+    fn find_schedulable_gpus_uses_physical_identity_for_reordered_cuda_devices() {
+        let local_gpus = serde_json::from_str(
+            r#"[
+                {"resource_id":0,"stream_name":"local:0","device_uuid":"GPU-00000000-0000-0000-0000-000000000001","total_memory_mb":24000,"used_memory_mb":2000},
+                {"resource_id":1,"stream_name":"local:1","device_uuid":"GPU-00000000-0000-0000-0000-000000000002","total_memory_mb":80000,"used_memory_mb":4000}
+            ]"#,
+        )
+        .unwrap();
+        let registry_workers = serde_json::from_str(
+            r#"[
+                {"stream":"native:cuda:0","device_index":0,"device_uuid":"GPU-00000000-0000-0000-0000-000000000002","physical_device_kind":"gpu"},
+                {"stream":"native:cuda:1","device_index":1,"device_uuid":"GPU-00000000-0000-0000-0000-000000000001","physical_device_kind":"gpu"}
+            ]"#,
+        )
+        .unwrap();
+
+        let resources = find_schedulable_gpus(local_gpus, registry_workers);
+        assert_eq!(resources.len(), 2);
+        let large = resources
+            .iter()
+            .find(|resource| resource.stream_name == "native:cuda:0")
+            .unwrap();
+        assert_eq!(large.total_memory_mb, 80_000);
+        assert_eq!(large.available_memory_mb(80), 60_000);
+        assert_eq!(large.resource_id, 1);
+        let small = resources
+            .iter()
+            .find(|resource| resource.stream_name == "native:cuda:1")
+            .unwrap();
+        assert_eq!(small.total_memory_mb, 24_000);
+        assert_eq!(small.resource_id, 0);
+    }
+
+    #[test]
     fn find_schedulable_gpus_skips_registry_gpus_without_local_match() {
         let merged = find_schedulable_gpus(
             Vec::new(),
             vec![RegistryWorkerMetadata {
                 stream: "execute.python.gpu.demo:gpu:local:0".to_string(),
                 device_index: 0,
+                device_uuid: None,
+                physical_device_kind: None,
                 device_kind: "gpu".to_string(),
                 executor_class: Some("python.gpu.demo".to_string()),
                 tags: vec!["demo".to_string()],
@@ -799,6 +885,7 @@ mod tests {
         let merged = find_schedulable_gpus(
             vec![ResourceInfo {
                 resource_id: 0,
+                device_uuid: None,
                 stream_name: "gpu:pod-a:0".to_string(),
                 total_memory_mb: 80_000,
                 used_memory_mb: 12_000,
@@ -812,6 +899,8 @@ mod tests {
                 RegistryWorkerMetadata {
                     stream: "gpu:pod-a:0".to_string(),
                     device_index: 0,
+                    device_uuid: None,
+                    physical_device_kind: None,
                     device_kind: "gpu".to_string(),
                     executor_class: Some("python.gpu.demo".to_string()),
                     tags: vec!["demo".to_string()],
@@ -821,6 +910,8 @@ mod tests {
                 RegistryWorkerMetadata {
                     stream: "gpu:pod-b:0".to_string(),
                     device_index: 0,
+                    device_uuid: None,
+                    physical_device_kind: None,
                     device_kind: "gpu".to_string(),
                     executor_class: Some("python.gpu.demo".to_string()),
                     tags: vec!["demo".to_string()],
@@ -842,6 +933,7 @@ mod tests {
             vec![
                 ResourceInfo {
                     resource_id: 0,
+                    device_uuid: None,
                     stream_name: "gpu:pod-a:0".to_string(),
                     total_memory_mb: 80_000,
                     used_memory_mb: 12_000,
@@ -853,6 +945,7 @@ mod tests {
                 },
                 ResourceInfo {
                     resource_id: 0,
+                    device_uuid: None,
                     stream_name: "gpu:pod-b:0".to_string(),
                     total_memory_mb: 80_000,
                     used_memory_mb: 12_000,
@@ -867,6 +960,8 @@ mod tests {
                 RegistryWorkerMetadata {
                     stream: "gpu:pod-a:0".to_string(),
                     device_index: 0,
+                    device_uuid: None,
+                    physical_device_kind: None,
                     device_kind: "gpu".to_string(),
                     executor_class: Some("python.gpu.demo".to_string()),
                     tags: vec!["demo".to_string()],
@@ -876,6 +971,8 @@ mod tests {
                 RegistryWorkerMetadata {
                     stream: "gpu:pod-b:0".to_string(),
                     device_index: 0,
+                    device_uuid: None,
+                    physical_device_kind: None,
                     device_kind: "gpu".to_string(),
                     executor_class: Some("python.gpu.demo".to_string()),
                     tags: vec!["demo".to_string()],

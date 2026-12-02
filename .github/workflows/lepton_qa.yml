@@ -9,7 +9,6 @@ on:
   workflow_run:
     workflows: ["Docker Build & Publish"]
     types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       image_tag:
@@ -25,6 +24,7 @@ on:
           - crps
           - benchmark
           - parity
+          - aifs2ens_e2e
       binary_image_tag:
         description: "Binary image tag for parity (defaults to image_tag if not set)"
         required: false
@@ -41,7 +41,13 @@ jobs:
     runs-on: linux-amd64-cpu4
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.path == '.github/workflows/docker-publish.yml' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.head_branch == 'main' ||
+        startsWith(github.event.workflow_run.head_branch, 'v'))) ||
       (github.event.issue.pull_request &&
        (contains(github.event.comment.body, '/lepton-all') ||
         contains(github.event.comment.body, '/lepton-cicd') ||
@@ -53,6 +59,7 @@ jobs:
       run_crps: ${{ steps.parse.outputs.run_crps }}
       run_benchmark: ${{ steps.parse.outputs.run_benchmark }}
       run_parity: ${{ steps.parse.outputs.run_parity }}
+      run_aifs2ens: ${{ steps.parse.outputs.run_aifs2ens }}
       image_tag: ${{ steps.image.outputs.tag }}
       sha: ${{ steps.pr.outputs.sha || steps.wr.outputs.sha }}
       pr_number: ${{ steps.pr.outputs.number }}
@@ -61,10 +68,11 @@ jobs:
         if: github.event_name == 'issue_comment'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENTER: ${{ github.event.comment.user.login }}
         run: |
-          PERMISSION=$(gh api repos/${{ github.repository }}/collaborators/${{ github.event.comment.user.login }}/permission --jq '.permission')
+          PERMISSION=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENTER/permission" --jq '.permission')
           if [[ "$PERMISSION" != "admin" && "$PERMISSION" != "write" ]]; then
-            echo "::error::User ${{ github.event.comment.user.login }} does not have write access (got: $PERMISSION)"
+            echo "::error::User $COMMENTER does not have write access (got: $PERMISSION)"
             exit 1
           fi
 
@@ -73,9 +81,10 @@ jobs:
         id: pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number }}
         run: |
-          PR_NUMBER=${{ github.event.issue.number }}
-          SHA=$(gh api repos/${{ github.repository }}/pulls/$PR_NUMBER --jq '.head.sha')
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
           SHORT_SHA=$(echo "$SHA" | cut -c1-7)
           echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
@@ -85,121 +94,124 @@ jobs:
       - name: Get workflow_run details
         if: github.event_name == 'workflow_run'
         id: wr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
         run: |
-          echo "sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$HEAD_REF" == main ]]; then
+            IMAGE_TAG="sha-${HEAD_SHA:0:7}"
+          else
+            [[ "$HEAD_REF" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]]
+            TAG_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$HEAD_REF" --jq '.sha')
+            if [[ "$TAG_SHA" != "$HEAD_SHA" ]]; then
+              echo "::error::Release tag $HEAD_REF no longer identifies the published commit"
+              exit 1
+            fi
+            IMAGE_TAG="$HEAD_REF"
+          fi
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Check Docker build status
         if: github.event_name == 'issue_comment'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.pr.outputs.sha }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
         run: |
-          SHA=${{ steps.pr.outputs.sha }}
-          CONCLUSION=$(gh api repos/${{ github.repository }}/commits/$SHA/check-runs \
+          CONCLUSION=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs" \
             --jq '.check_runs[] | select(.name == "Build & Push to NGC") | .conclusion' | head -1)
           if [[ "$CONCLUSION" != "success" ]]; then
-            gh pr comment ${{ steps.pr.outputs.number }} \
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
               --body "Cannot run Lepton QA: Docker image build has not succeeded for commit \`${SHA:0:7}\`. Current status: \`${CONCLUSION:-not found}\`. Please ensure the **Docker Build & Publish** check passes first."
             exit 1
           fi
 
       - name: Parse command
         id: parse
+        env:
+          PR_COMMENT: ${{ github.event.comment.body }}
+          REQUESTED_SUITE: ${{ inputs.suite }}
+          UPSTREAM_REF: ${{ github.event.workflow_run.head_branch }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            SUITE="${{ inputs.suite }}"
-            case "$SUITE" in
-              all)
-                echo "run_cicd=true" >> "$GITHUB_OUTPUT"
-                echo "run_crps=true" >> "$GITHUB_OUTPUT"
-                echo "run_benchmark=true" >> "$GITHUB_OUTPUT"
-                echo "run_parity=false" >> "$GITHUB_OUTPUT"
-                ;;
-              cicd)
-                echo "run_cicd=true" >> "$GITHUB_OUTPUT"
-                echo "run_crps=false" >> "$GITHUB_OUTPUT"
-                echo "run_benchmark=false" >> "$GITHUB_OUTPUT"
-                echo "run_parity=false" >> "$GITHUB_OUTPUT"
-                ;;
-              crps)
-                echo "run_cicd=false" >> "$GITHUB_OUTPUT"
-                echo "run_crps=true" >> "$GITHUB_OUTPUT"
-                echo "run_benchmark=false" >> "$GITHUB_OUTPUT"
-                echo "run_parity=false" >> "$GITHUB_OUTPUT"
-                ;;
-              benchmark)
-                echo "run_cicd=false" >> "$GITHUB_OUTPUT"
-                echo "run_crps=false" >> "$GITHUB_OUTPUT"
-                echo "run_benchmark=true" >> "$GITHUB_OUTPUT"
-                echo "run_parity=false" >> "$GITHUB_OUTPUT"
-                ;;
-              parity)
-                echo "run_cicd=false" >> "$GITHUB_OUTPUT"
-                echo "run_crps=false" >> "$GITHUB_OUTPUT"
-                echo "run_benchmark=false" >> "$GITHUB_OUTPUT"
-                echo "run_parity=true" >> "$GITHUB_OUTPUT"
-                ;;
+          RUN_CICD=false
+          RUN_CRPS=false
+          RUN_BENCHMARK=false
+          RUN_PARITY=false
+          RUN_AIFS2ENS=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            case "$REQUESTED_SUITE" in
+              all)          RUN_CICD=true; RUN_CRPS=true; RUN_BENCHMARK=true; RUN_AIFS2ENS=true ;;
+              cicd)         RUN_CICD=true; RUN_AIFS2ENS=true ;;
+              crps)         RUN_CRPS=true ;;
+              benchmark)    RUN_BENCHMARK=true ;;
+              parity)       RUN_PARITY=true ;;
+              aifs2ens_e2e) RUN_AIFS2ENS=true ;;
             esac
-          elif [[ "${{ github.event_name }}" == "workflow_run" ]]; then
-            echo "run_cicd=true" >> "$GITHUB_OUTPUT"
-            echo "run_crps=true" >> "$GITHUB_OUTPUT"
-            echo "run_benchmark=true" >> "$GITHUB_OUTPUT"
-            # Parity requires both service and binary images; the binary image
-            # is built by a separate workflow so it may not be ready yet when
-            # this workflow_run fires. Keep parity as manual-only.
-            echo "run_parity=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            RUN_AIFS2ENS=true
+            if [[ "$UPSTREAM_REF" == main ]]; then
+              RUN_CICD=true
+              RUN_CRPS=true
+              RUN_BENCHMARK=true
+            fi
           else
-            COMMENT="${{ github.event.comment.body }}"
-            RUN_CICD=false
-            RUN_CRPS=false
-            RUN_BENCHMARK=false
-            RUN_PARITY=false
-            if echo "$COMMENT" | grep -q '/lepton-all'; then
+            if [[ "$PR_COMMENT" == *'/lepton-all'* ]]; then
               RUN_CICD=true
               RUN_CRPS=true
               RUN_BENCHMARK=true
+              RUN_AIFS2ENS=true
             fi
-            if echo "$COMMENT" | grep -q '/lepton-cicd'; then
+            if [[ "$PR_COMMENT" == *'/lepton-cicd'* ]]; then
               RUN_CICD=true
+              RUN_AIFS2ENS=true
             fi
-            if echo "$COMMENT" | grep -q '/lepton-crps'; then
-              RUN_CRPS=true
-            fi
-            if echo "$COMMENT" | grep -q '/lepton-benchmark'; then
-              RUN_BENCHMARK=true
-            fi
-            if echo "$COMMENT" | grep -q '/lepton-parity'; then
-              RUN_PARITY=true
-            fi
-            echo "run_cicd=$RUN_CICD" >> "$GITHUB_OUTPUT"
-            echo "run_crps=$RUN_CRPS" >> "$GITHUB_OUTPUT"
-            echo "run_benchmark=$RUN_BENCHMARK" >> "$GITHUB_OUTPUT"
-            echo "run_parity=$RUN_PARITY" >> "$GITHUB_OUTPUT"
+            if [[ "$PR_COMMENT" == *'/lepton-crps'* ]]; then RUN_CRPS=true; fi
+            if [[ "$PR_COMMENT" == *'/lepton-benchmark'* ]]; then RUN_BENCHMARK=true; fi
+            if [[ "$PR_COMMENT" == *'/lepton-parity'* ]]; then RUN_PARITY=true; fi
           fi
+          {
+            echo "run_cicd=$RUN_CICD"
+            echo "run_crps=$RUN_CRPS"
+            echo "run_benchmark=$RUN_BENCHMARK"
+            echo "run_parity=$RUN_PARITY"
+            echo "run_aifs2ens=$RUN_AIFS2ENS"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Check binary image build status (required for parity)
         if: github.event_name == 'issue_comment' && steps.parse.outputs.run_parity == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.pr.outputs.sha }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
         run: |
-          SHA=${{ steps.pr.outputs.sha }}
-          CONCLUSION=$(gh api repos/${{ github.repository }}/commits/$SHA/check-runs \
+          CONCLUSION=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs" \
             --jq '.check_runs[] | select(.name == "Build & Push CLI Runtime Image") | .conclusion' | head -1)
           if [[ "$CONCLUSION" != "success" ]]; then
-            gh pr comment ${{ steps.pr.outputs.number }} \
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
               --body "Cannot run parity QA: binary image build has not succeeded for commit \`${SHA:0:7}\`. Current status: \`${CONCLUSION:-not found}\`. Please ensure the **PhysicsNeMo Serve CLI Docker** check passes first."
             exit 1
           fi
 
       - name: Determine image tag
         id: image
+        env:
+          REQUESTED_IMAGE: ${{ inputs.image_tag }}
+          PR_IMAGE: ${{ steps.pr.outputs.image_tag }}
+          UPSTREAM_IMAGE: ${{ steps.wr.outputs.image_tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.image_tag }}"
-          elif [[ "${{ github.event_name }}" == "workflow_run" ]]; then
-            SHORT_SHA=$(echo "${{ github.event.workflow_run.head_sha }}" | cut -c1-7)
-            TAG="sha-${SHORT_SHA}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ -z "$REQUESTED_IMAGE" || "$REQUESTED_IMAGE" =~ [[:space:]] ]]; then
+              echo "::error::image_tag must be a single image reference or tag"
+              exit 1
+            fi
+            TAG="$REQUESTED_IMAGE"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            TAG="$UPSTREAM_IMAGE"
           else
-            TAG="${{ steps.pr.outputs.image_tag }}"
+            TAG="$PR_IMAGE"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -207,26 +219,34 @@ jobs:
         if: github.event_name == 'issue_comment'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.pr.outputs.sha }}
+          RUN_CICD: ${{ steps.parse.outputs.run_cicd }}
+          RUN_CRPS: ${{ steps.parse.outputs.run_crps }}
+          RUN_BENCHMARK: ${{ steps.parse.outputs.run_benchmark }}
+          RUN_PARITY: ${{ steps.parse.outputs.run_parity }}
+          RUN_AIFS2ENS: ${{ steps.parse.outputs.run_aifs2ens }}
         run: |
-          SHA=${{ steps.pr.outputs.sha }}
-          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
           set_status() {
-            gh api repos/${{ github.repository }}/statuses/$SHA \
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
               -f state="$1" -f context="$2" -f description="$3" -f target_url="$RUN_URL"
           }
 
-          if [[ "${{ steps.parse.outputs.run_cicd }}" == "true" ]]; then
+          if [[ "$RUN_CICD" == true ]]; then
             set_status pending "Lepton QA (cicd)" "Queued"
           fi
-          if [[ "${{ steps.parse.outputs.run_crps }}" == "true" ]]; then
+          if [[ "$RUN_CRPS" == true ]]; then
             set_status pending "Lepton QA (crps)" "Queued"
           fi
-          if [[ "${{ steps.parse.outputs.run_benchmark }}" == "true" ]]; then
+          if [[ "$RUN_BENCHMARK" == true ]]; then
             set_status pending "Lepton QA (benchmark)" "Queued"
           fi
-          if [[ "${{ steps.parse.outputs.run_parity }}" == "true" ]]; then
+          if [[ "$RUN_PARITY" == true ]]; then
             set_status pending "Lepton QA (parity)" "Queued"
+          fi
+          if [[ "$RUN_AIFS2ENS" == true ]]; then
+            set_status pending "Lepton QA (AIFS2ENS)" "Queued"
           fi
 
   # ─── CICD: deploy → pytest → teardown ──────────────────────────────
@@ -249,6 +269,7 @@ jobs:
 
       - name: Run CICD tests
         env:
+          IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
           LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
           LEPTON_WORKSPACE_ID: ${{ secrets.LEPTON_WORKSPACE_ID }}
           LEPTON_NODE_GROUP: ${{ secrets.LEPTON_NODE_GROUP }}
@@ -260,16 +281,149 @@ jobs:
           PULL_SECRET: ${{ secrets.PULL_SECRET }}
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
         run: |
-          IMAGE_TAG="${{ needs.gate.outputs.image_tag }}"
           if [[ "$IMAGE_TAG" == *"/"* ]]; then
             FULL_IMAGE="$IMAGE_TAG"
           else
-            FULL_IMAGE="${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}:${IMAGE_TAG}"
+            FULL_IMAGE="$DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
           fi
           uv run --extra qa python -u qa/scripts/run_qa.py \
             --service rust \
             --image-tag "$FULL_IMAGE" \
             --suite cicd
+
+  aifs2ens-e2e:
+    name: Lepton QA (AIFS2ENS)
+    needs: [gate]
+    if: needs.gate.result == 'success' && needs.gate.outputs.run_aifs2ens == 'true'
+    runs-on: linux-amd64-cpu4
+    steps:
+      - name: Check fixture configuration
+        env:
+          QA_AIFS2ENS_LUSTRE_DIR: ${{ vars.QA_AIFS2ENS_LUSTRE_DIR }}
+          QA_AIFS2ENS_FIXTURE_DIR: ${{ vars.QA_AIFS2ENS_FIXTURE_DIR }}
+        run: |
+          if [[ -z "${QA_AIFS2ENS_LUSTRE_DIR//[[:space:]]/}" || -z "${QA_AIFS2ENS_FIXTURE_DIR//[[:space:]]/}" ]]; then
+            echo "::error::Configure QA_AIFS2ENS_LUSTRE_DIR and QA_AIFS2ENS_FIXTURE_DIR repository variables before running AIFS2ENS QA"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Verify the published serving image and pin its digest
+        shell: bash
+        env:
+          PUBLISHED_IMAGE: ${{ needs.gate.outputs.image_tag }}
+          REGISTRY_HOST: ${{ vars.NGC_REGISTRY }}
+          SERVING_REPOSITORY: ${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}
+          NGC_PASSWORD: ${{ secrets.NGC_REGISTRY_PASSWORD }}
+        run: |
+          case "$PUBLISHED_IMAGE" in
+            "$SERVING_REPOSITORY:"*|"$SERVING_REPOSITORY@"*)
+              IMAGE_REF="$PUBLISHED_IMAGE"
+              ;;
+            */*)
+              echo "::error::AIFS2ENS QA requires an image from the configured serving repository"
+              exit 1
+              ;;
+            *)
+              IMAGE_REF="$SERVING_REPOSITORY:$PUBLISHED_IMAGE"
+              ;;
+          esac
+
+          # Use the standalone registry client on the CPU runner without a Docker daemon.
+          ARCHIVE="$RUNNER_TEMP/aifs2ens-crane.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_x86_64.tar.gz \
+            --output "$ARCHIVE"
+          echo "c1d593d01551f2c9a3df5ca0a0be4385a839bd9b86d4a76e18d7b17d16559127  $ARCHIVE" | sha256sum --check --strict
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP" crane
+          CRANE="$RUNNER_TEMP/crane"
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/aifs2ens-registry.XXXXXX")
+          export DOCKER_CONFIG
+          trap '[[ ! -e "$DOCKER_CONFIG/config.json" ]] || rm -- "$DOCKER_CONFIG/config.json"; rmdir -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$NGC_PASSWORD" | "$CRANE" auth login "$REGISTRY_HOST" -u '$oauthtoken' --password-stdin
+
+          DIGEST=$("$CRANE" digest "$IMAGE_REF")
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          VERIFIED_REF="$SERVING_REPOSITORY@$DIGEST"
+          EXPECTED_SHA=$(git rev-parse HEAD)
+          IMAGE_SHA=$("$CRANE" config --platform linux/amd64 "$VERIFIED_REF" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')
+          if [[ "$IMAGE_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Published image revision does not match the QA checkout $EXPECTED_SHA"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/aifs2ens-evidence"
+          (umask 077; echo "$VERIFIED_REF" > "$RUNNER_TEMP/aifs2ens-image-ref")
+          echo "$DIGEST" > "$RUNNER_TEMP/aifs2ens-evidence/image-digest.txt"
+          echo "$EXPECTED_SHA" > "$RUNNER_TEMP/aifs2ens-evidence/source-sha.txt"
+
+      - uses: astral-sh/setup-uv@v3
+      - name: Install Lepton CLI
+        run: |
+          uv tool install leptonai
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Test the published serving image
+        env:
+          DOCKER_REGISTRY: ${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}
+          IMAGE_NAME: ${{ secrets.NGC_IMAGE }}
+          LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
+          LEPTON_WORKSPACE_ID: ${{ secrets.LEPTON_WORKSPACE_ID }}
+          LEPTON_NODE_GROUP: ${{ secrets.LEPTON_NODE_GROUP }}
+          LEPTON_PULL_SECRET: ${{ secrets.PULL_SECRET }}
+          LEPTON_HF_TOKEN_SECRET: ${{ vars.LEPTON_HF_TOKEN_SECRET }}
+          NFS_MOUNT_BASE: ${{ vars.NFS_MOUNT_BASE }}
+          QA_AIFS2ENS_LUSTRE_DIR: ${{ vars.QA_AIFS2ENS_LUSTRE_DIR }}
+          QA_AIFS2ENS_FIXTURE_DIR: ${{ vars.QA_AIFS2ENS_FIXTURE_DIR }}
+          QA_AIFS2ENS_START_TIME: ${{ vars.QA_AIFS2ENS_START_TIME }}
+          QA_AIFS2ENS_SOURCE: ${{ vars.QA_AIFS2ENS_SOURCE }}
+        run: |
+          FULL_IMAGE=$(cat "$RUNNER_TEMP/aifs2ens-image-ref")
+          uv run --frozen --extra qa python -u qa/scripts/run_qa.py \
+            --service rust --image-tag "$FULL_IMAGE" --suite aifs2ens_e2e \
+            --lustre-dir "$QA_AIFS2ENS_LUSTRE_DIR" --num-proc 1 \
+            --artifact-dir "$RUNNER_TEMP/aifs2ens-run"
+
+      - name: Prepare public test evidence
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          raw = tmp / "aifs2ens-run"
+          public = tmp / "aifs2ens-evidence"
+          case_name = "test_aifs2ens_https_forecast_and_download"
+          cases = []
+          for report in (raw / "pytest-results").glob("*.xml"):
+              for case in ET.parse(report).iter("testcase"):
+                  if case.get("name") == case_name:
+                      result = next(
+                          (kind for kind in ("error", "failure", "skipped") if case.find(kind) is not None),
+                          "passed",
+                      )
+                      cases.append({"name": case_name, "result": result, "seconds": float(case.get("time", "0"))})
+          if cases:
+              (public / "pytest-summary.json").write_text(json.dumps(cases, indent=2) + "\n")
+          for summary in raw.glob("aifs2ens-e2e-*/summary.json"):
+              data = json.loads(summary.read_text())
+              checks = {key: data[key] for key in ("status", "archive_bytes", "archive_sha256", "fields")}
+              (public / "forecast-summary.json").write_text(json.dumps(checks, indent=2) + "\n")
+          PY
+
+      - name: Preserve endpoint test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aifs2ens-e2e
+          path: ${{ runner.temp }}/aifs2ens-evidence/
 
   # ─── CRPS: deploy baseline + candidate, compare ────────────────────
   crps:
@@ -291,6 +445,7 @@ jobs:
 
       - name: Run CRPS comparison
         env:
+          IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
           LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
           LEPTON_WORKSPACE_ID: ${{ secrets.LEPTON_WORKSPACE_ID }}
           LEPTON_NODE_GROUP: ${{ secrets.LEPTON_NODE_GROUP }}
@@ -303,11 +458,10 @@ jobs:
           PULL_SECRET: ${{ secrets.PULL_SECRET }}
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
         run: |
-          IMAGE_TAG="${{ needs.gate.outputs.image_tag }}"
           if [[ "$IMAGE_TAG" == *"/"* ]]; then
             FULL_IMAGE="$IMAGE_TAG"
           else
-            FULL_IMAGE="${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}:${IMAGE_TAG}"
+            FULL_IMAGE="$DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
           fi
           uv run --extra qa python -u qa/scripts/run_lepton_crps_compare.py \
             --candidate-image-tag "$FULL_IMAGE" \
@@ -335,6 +489,7 @@ jobs:
 
       - name: Run Rust IO benchmark
         env:
+          IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
           LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
           LEPTON_WORKSPACE_ID: ${{ secrets.LEPTON_WORKSPACE_ID }}
           LEPTON_NODE_GROUP: ${{ secrets.LEPTON_NODE_GROUP }}
@@ -346,7 +501,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
         run: |
           uv run --extra qa python -u qa/scripts/run_lepton_rust_io_benchmark.py \
-            --image-tag "${{ needs.gate.outputs.image_tag }}" \
+            --image-tag "$IMAGE_TAG" \
             --preset benchmark-report
 
   # ─── Parity: service-mode vs binary-mode CFD benchmark ────────────
@@ -369,6 +524,8 @@ jobs:
 
       - name: Run service-mode vs binary-mode parity check
         env:
+          IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
+          BINARY_TAG: ${{ inputs.binary_image_tag || needs.gate.outputs.image_tag }}
           LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
           LEPTON_WORKSPACE_ID: ${{ secrets.LEPTON_WORKSPACE_ID }}
           LEPTON_NODE_GROUP: ${{ secrets.LEPTON_NODE_GROUP }}
@@ -379,17 +536,15 @@ jobs:
           PULL_SECRET: ${{ secrets.PULL_SECRET }}
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
         run: |
-          IMAGE_TAG="${{ needs.gate.outputs.image_tag }}"
-          BINARY_TAG="${{ inputs.binary_image_tag || needs.gate.outputs.image_tag }}"
           if [[ "$IMAGE_TAG" == *"/"* ]]; then
             FULL_IMAGE="$IMAGE_TAG"
           else
-            FULL_IMAGE="${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}:${IMAGE_TAG}"
+            FULL_IMAGE="$DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
           fi
           if [[ "$BINARY_TAG" == *"/"* ]]; then
             FULL_BINARY_IMAGE="$BINARY_TAG"
           else
-            FULL_BINARY_IMAGE="${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/physicsnemo-serve-cmd:${BINARY_TAG}"
+            FULL_BINARY_IMAGE="$DOCKER_REGISTRY/physicsnemo-serve-cmd:$BINARY_TAG"
           fi
           uv run python qa/scripts/run_lepton_service_binary_parity.py \
             --image-tag "$FULL_IMAGE" \
@@ -398,19 +553,29 @@ jobs:
   # ─── Report final status back to PR ────────────────────────────────
   report-status:
     name: Report Status
-    needs: [gate, cicd, crps, benchmark, parity]
+    needs: [gate, cicd, aifs2ens-e2e, crps, benchmark, parity]
     runs-on: linux-amd64-cpu4
     if: always() && needs.gate.result == 'success' && needs.gate.outputs.sha != ''
     steps:
       - name: Report commit statuses
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          CICD_RESULT: ${{ needs.cicd.result }}
+          CRPS_RESULT: ${{ needs.crps.result }}
+          BENCHMARK_RESULT: ${{ needs.benchmark.result }}
+          PARITY_RESULT: ${{ needs.parity.result }}
+          AIFS2ENS_RESULT: ${{ needs.aifs2ens-e2e.result }}
+          RUN_CICD: ${{ needs.gate.outputs.run_cicd }}
+          RUN_CRPS: ${{ needs.gate.outputs.run_crps }}
+          RUN_BENCHMARK: ${{ needs.gate.outputs.run_benchmark }}
+          RUN_PARITY: ${{ needs.gate.outputs.run_parity }}
+          RUN_AIFS2ENS: ${{ needs.gate.outputs.run_aifs2ens }}
         run: |
-          SHA=${{ needs.gate.outputs.sha }}
-          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
           set_status() {
-            gh api repos/${{ github.repository }}/statuses/$SHA \
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
               -f state="$1" -f context="$2" -f description="$3" -f target_url="$RUN_URL"
           }
 
@@ -430,7 +595,22 @@ jobs:
             esac
           }
 
-          report_job "${{ needs.cicd.result }}" "Lepton QA (cicd)" "${{ needs.gate.outputs.run_cicd }}"
-          report_job "${{ needs.crps.result }}" "Lepton QA (crps)" "${{ needs.gate.outputs.run_crps }}"
-          report_job "${{ needs.benchmark.result }}" "Lepton QA (benchmark)" "${{ needs.gate.outputs.run_benchmark }}"
-          report_job "${{ needs.parity.result }}" "Lepton QA (parity)" "${{ needs.gate.outputs.run_parity }}"
+          if [[ "$RUN_CICD" == true && "$RUN_AIFS2ENS" == true ]]; then
+            if [[ "$CICD_RESULT" == success && "$AIFS2ENS_RESULT" == success ]]; then
+              set_status success "Lepton QA (cicd)" "CICD and AIFS2ENS passed"
+            else
+              set_status failure "Lepton QA (cicd)" "CICD: $CICD_RESULT, AIFS2ENS: $AIFS2ENS_RESULT"
+            fi
+          else
+            report_job "$CICD_RESULT" "Lepton QA (cicd)" "$RUN_CICD"
+          fi
+          report_job "$CRPS_RESULT" "Lepton QA (crps)" "$RUN_CRPS"
+          report_job "$BENCHMARK_RESULT" "Lepton QA (benchmark)" "$RUN_BENCHMARK"
+          report_job "$PARITY_RESULT" "Lepton QA (parity)" "$RUN_PARITY"
+          if [[ "$RUN_AIFS2ENS" == true ]]; then
+            if [[ "$AIFS2ENS_RESULT" == success ]]; then
+              set_status success "Lepton QA (AIFS2ENS)" "Passed"
+            else
+              set_status failure "Lepton QA (AIFS2ENS)" "Result: $AIFS2ENS_RESULT"
+            fi
+          fi

@@ -27,6 +27,7 @@ dependencies = [
 [project.optional-dependencies]
 qa = [
     "dask[array]",
+    "netCDF4>=1.6.4,<1.7.3",
     "pytest-html",
     "pytest-xdist",
     "xarray",
@@ -37,6 +38,7 @@ qa = [
 norecursedirs = ["scicomp-rq", ".uv-cache", ".venv", "qa"]
 pythonpath = [".", "scripts", "python", "python/e2s_tools"]
 markers = [
+    "aurora_e2e: opt-in live Aurora GPU endpoint test",
     "publication: tests that require live object-storage publication",
     "rust_only: tests that require the Rust service",
 ]

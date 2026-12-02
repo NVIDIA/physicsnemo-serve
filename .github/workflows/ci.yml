@@ -129,7 +129,17 @@ jobs:
       - name: Run tests
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
-        run: uv run pytest tests python/e2s_tools qa/scripts/test_rust_io_benchmark.py -v
+        run: >-
+          uv run --locked --python 3.12 --extra qa pytest
+          tests python/e2s_tools qa/scripts/test_rust_io_benchmark.py -v
+      - name: Run Aurora runtime tests on CPU
+        run: |
+          uv pip install --python .venv/bin/python \
+            --index https://download.pytorch.org/whl/cpu torch==2.10.0+cpu
+          uv pip install --python .venv/bin/python eccodes==2.47.0
+          uv run --no-sync python -c "import eccodes, torch"
+          uv run --no-sync pytest -v tests/test_aurora1p5_ensemble_plugin.py \
+            tests/test_aurora_analysis_grib.py
 
   inference-cpu:
     name: Model Builder and Native SDK CPU

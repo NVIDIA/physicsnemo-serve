@@ -73,8 +73,6 @@ else
 fi
 
 echo "==> Removing deployment: $LEPTON_ENDPOINT_NAME"
-lep deployment remove -n "$LEPTON_ENDPOINT_NAME" || {
-    echo "Warning: deployment remove failed (may already be gone)" >&2
-}
+lep deployment remove -n "$LEPTON_ENDPOINT_NAME"
 
 echo "==> Teardown complete"

@@ -860,6 +860,20 @@ class PrepareResult:
 
 
 @dataclass(frozen=True)
+class PrepareDeferred:
+    """Keep the existing request in prepare while an external prerequisite is pending."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class PrepareFailed:
+    """Finish the existing request with an error from prepare."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
 class OutputRef:
     name: str
     media_type: str

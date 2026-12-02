@@ -8,13 +8,14 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config::{PrepareRoleConfig, PythonRuntimeEnvConfig, parse_role_config};
-use crate::traits::{BoxFuture, MessageSink, RoleEnv, WorkerRole};
+use crate::traits::{BoxFuture, MessageSink, RoleEnv, WorkerRole, message_deferred};
 
 #[derive(Debug, Clone, Deserialize)]
 struct PrepareEnvelope {
@@ -23,6 +24,13 @@ struct PrepareEnvelope {
 }
 
 use crate::roles::stage::{StageContext, StageDescriptor};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum PrepareOutcome {
+    Deferred { reason: String },
+    Failed { reason: String },
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct PrepareHookOutput {
@@ -44,6 +52,8 @@ struct PrepareHookOutput {
     fanout_items: Option<JsonValue>,
     #[serde(default)]
     next_stage_id: Option<String>,
+    #[serde(default)]
+    prepare_outcome: Option<PrepareOutcome>,
 }
 
 pub struct PrepareRole {
@@ -187,14 +197,41 @@ impl PrepareRole {
     ) -> Result<()> {
         let (typed, mut payload) = decode_prepare_payload(msg.payload())?;
         let default_next_stage = typed.stage_context.next_stage("prepare")?;
-        let hook_output = self.run_prepare_hook(&payload).await?;
+        let mut hook_output = self.run_prepare_hook(&payload).await?;
 
-        let next_stage = apply_prepare_output(
-            &mut payload,
-            hook_output,
-            &typed.stage_context,
-            &default_next_stage,
-        )?;
+        let next_stage = match hook_output.prepare_outcome.take() {
+            Some(PrepareOutcome::Deferred { reason }) => {
+                if reason.trim().is_empty() {
+                    return Err(anyhow!(
+                        "prepare: deferred outcome requires a nonempty reason"
+                    ));
+                }
+                return Err(message_deferred(reason));
+            }
+            Some(PrepareOutcome::Failed { reason }) => {
+                if reason.trim().is_empty() {
+                    return Err(anyhow!(
+                        "prepare: failed outcome requires a nonempty reason"
+                    ));
+                }
+                let next_stage = typed
+                    .stage_context
+                    .pipeline
+                    .iter()
+                    .find(|stage| stage.phase == "results")
+                    .cloned()
+                    .context("prepare: failed outcome requires a results stage")?;
+                payload =
+                    failed_prepare_result(&payload, msg.run_id(), &typed.workflow_id, &reason);
+                next_stage
+            }
+            None => apply_prepare_output(
+                &mut payload,
+                hook_output,
+                &typed.stage_context,
+                &default_next_stage,
+            )?,
+        };
         let updated_payload =
             serde_json::to_string(&payload).context("prepare: failed to encode payload")?;
 
@@ -208,6 +245,32 @@ impl PrepareRole {
             })?;
         Ok(())
     }
+}
+
+fn failed_prepare_result(
+    payload: &JsonValue,
+    run_id: &str,
+    workflow_id: &str,
+    reason: &str,
+) -> JsonValue {
+    let mut request = payload
+        .get("request")
+        .and_then(JsonValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for field in ["operation", "parameters"] {
+        if let Some(value) = payload.get(field) {
+            request.entry(field).or_insert_with(|| value.clone());
+        }
+    }
+    json!({
+        "run_id": run_id,
+        "workflow": workflow_id,
+        "status": "failed",
+        "error": reason,
+        "completed_at": Utc::now().to_rfc3339(),
+        "request": request,
+    })
 }
 
 fn decode_prepare_payload(raw: &str) -> Result<(PrepareEnvelope, JsonValue)> {
@@ -787,6 +850,89 @@ def prepare(ctx):
         );
         assert_eq!(forwarded["stage_context"]["current_stage_id"], "schedule");
         assert_eq!(forwarded["stage_context"]["current_phase"], "schedule");
+    }
+
+    #[tokio::test]
+    async fn prepare_role_can_defer_resume_and_fail_without_inference() {
+        let _guard = test_env::env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_root = write_plugin(&tmp);
+        let plugin_parent = plugin_root.parent().unwrap().to_string_lossy();
+        let _plugin_dir = EnvRestore::set("PLUGIN_DIR", Some(&plugin_parent));
+        std::fs::write(
+            plugin_root.join("plugin.py"),
+            r#"
+from pathlib import Path
+
+from plugin_sdk import PluginWorkflow, PrepareDeferred, PrepareFailed, PrepareResult
+
+class Workflow(PluginWorkflow):
+    def prepare(self, request, ctx):
+        state = Path(__file__).with_name("input-state")
+        if not state.exists():
+            return PrepareDeferred("waiting for input")
+        if state.read_text() == "failed":
+            return PrepareFailed("input deadline expired")
+        return PrepareResult(inputs={"snapshot": "pinned"})
+
+WORKFLOW = Workflow
+"#,
+        )
+        .unwrap();
+        let role = PrepareRole::from_env(&prepare_env(&runner_path())).unwrap();
+        let msg = scicomp_rq::Message::new(
+            "1-0",
+            "test:prepare",
+            "prepare:grp",
+            "run-deferred",
+            json!({
+                "run_id": "run-deferred",
+                "workflow_id": "demo-plugin",
+                "operation": "both",
+                "parameters": {"requested": true},
+                "request": {"content_type": "application/json", "raw_fields": {"requested": true}},
+                "stage_context": {
+                    "current_stage_id": "prepare",
+                    "current_phase": "prepare",
+                    "pipeline": [
+                        {"id": "prepare", "phase": "prepare", "queue": "prepare", "next": "schedule"},
+                        {"id": "schedule", "phase": "schedule", "queue": "schedule", "next": "results"},
+                        {"id": "results", "phase": "results", "queue": "results", "next": null}
+                    ]
+                }
+            }).to_string(),
+            "prepare",
+        );
+        let sink = RecordingSink::new();
+
+        let deferred = role.handle(&msg, "prepare", &sink).await.unwrap_err();
+        assert!(crate::traits::is_message_deferred_error(&deferred));
+        assert_eq!(deferred.to_string(), "waiting for input");
+        assert!(sink.writes().is_empty());
+
+        std::fs::write(plugin_root.join("input-state"), "ready").unwrap();
+        role.handle(&msg, "prepare", &sink).await.unwrap();
+        let writes = sink.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].dest_stream, "schedule");
+        let ready: Value = serde_json::from_str(&writes[0].payload).unwrap();
+        assert_eq!(ready["run_id"], "run-deferred");
+        assert_eq!(ready["parameters"]["snapshot"], "pinned");
+
+        std::fs::write(plugin_root.join("input-state"), "failed").unwrap();
+        let sink = RecordingSink::new();
+        role.handle(&msg, "prepare", &sink).await.unwrap();
+        let writes = sink.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].dest_stream, "results");
+        assert_eq!(writes[0].stage, "results");
+        let failed: Value = serde_json::from_str(&writes[0].payload).unwrap();
+        assert_eq!(failed["run_id"], "run-deferred");
+        assert_eq!(failed["workflow"], "demo-plugin");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["error"], "input deadline expired");
+        assert_eq!(failed["request"]["operation"], "both");
+        assert_eq!(failed["request"]["parameters"]["requested"], true);
     }
 
     #[test]

@@ -1,0 +1,8 @@
+{
+  "forecast_times": ["2025-01-01T00:00:00"],
+  "nsteps": 12,
+  "nensemble": 2,
+  "batch_size": 1,
+  "seed": 1000,
+  "output_variables": ["t2m", "msl", "z500", "tp1h"]
+}

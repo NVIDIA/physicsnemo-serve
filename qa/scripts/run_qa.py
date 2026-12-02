@@ -31,6 +31,7 @@ Usage:
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite stress
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite cfd_e2e
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite aifs2ens_e2e
+    python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite aurora_e2e
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --num-proc 1
     python scripts/run_qa.py --service rust --image-tag v0.1.20260518.0 --suite cicd \
         --workflows e2s-deterministic,earth2-deterministic
@@ -88,6 +89,7 @@ ENDPOINT_LOG_POLL_INTERVAL = 30  # seconds
 ENDPOINT_LOG_COMMAND_TIMEOUT = 45  # seconds
 DEFAULT_ARTIFACT_DIR = REPO_ROOT / "artifacts"
 ENDPOINT_TOKEN_LENGTH = 32
+AURORA_E2E_WORKFLOW_ID = "e2s-aurora1p5-ensemble"
 CFD_E2E_WORKFLOW_ID = "physicsnemo-cfd-surface-benchmark"
 CFD_E2E_EXECUTOR_CLASS = "physicsnemo-cfd-gpu"
 AIFS2ENS_E2E_SUITE = "aifs2ens_e2e"
@@ -179,7 +181,7 @@ def determine_e2s_workflows(
     1. PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID env var (single workflow, legacy mode)
     2. --workflows CLI arg (comma-separated list)
     3. For Rust publication QA: plugins selected by the publication requests
-    4. For Rust CFD-only QA (cfd_e2e): no E2S workflows
+    4. For Rust Aurora or CFD E2E: only Aurora or no E2S workflows, respectively
     5. For the Rust service: full list of all known E2S plugin IDs (one deploy each)
        For the Python service: single deployment running all workflows at once
     """
@@ -207,6 +209,8 @@ def determine_e2s_workflows(
 
     if service == "rust" and suite == "cfd_e2e":
         return []
+    if service == "rust" and suite == "aurora_e2e":
+        return [AURORA_E2E_WORKFLOW_ID]
 
     if service == "python":
         return [WORKFLOW_ALL]
@@ -1071,7 +1075,7 @@ def teardown(
     workspace_id: str,
     workspace_token: str,
     endpoint_name: str,
-):
+) -> int:
     """Remove the Lepton deployment.
 
     TODO: On test failure, consider terminating (scale to 0) instead of
@@ -1087,7 +1091,11 @@ def teardown(
     }
     returncode, _ = run_streaming([str(TEARDOWN_SCRIPT)], env=env)
     if returncode != 0:
-        print(f"Warning: teardown exited with code {returncode}", file=sys.stderr)
+        print(
+            f"Warning: teardown of {endpoint_name} exited with code {returncode}",
+            file=sys.stderr,
+        )
+    return returncode
 
 
 def run_pytest(
@@ -1123,6 +1131,9 @@ def run_pytest(
         timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         if suite == AIFS2ENS_E2E_SUITE:
             timestamp += f"-{time.time_ns()}"
+        elif suite == "aurora_e2e":
+            # Each invocation must prove its own forecast ran successfully.
+            timestamp += f"-{secrets.token_hex(4)}"
         workflow_slug = os.environ.get(
             "PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID", ""
         ).strip()
@@ -1154,6 +1165,21 @@ def run_pytest(
         and not _aifs2ens_test_passed(junit_path)
     ):
         print(f"Error: JUnit does not show a pass for {AIFS2ENS_E2E_TEST_NAME}.")
+        return 1
+    if result.returncode == 0 and suite == "aurora_e2e":
+        try:
+            cases = ET.parse(junit_path).iter("testcase") if junit_path else ()
+            if any(
+                case.get("name") == "test_aurora1p5_ensemble_service"
+                and not any(
+                    child.tag in {"skipped", "failure", "error"} for child in case
+                )
+                for case in cases
+            ):
+                return 0
+        except (OSError, ET.ParseError):
+            pass
+        print("Error: Aurora endpoint inference test did not pass.", flush=True)
         return 1
     return result.returncode
 
@@ -1240,15 +1266,16 @@ def run_one_workflow(
         if log_thread and log_thread.is_alive():
             log_thread.join(timeout=5)
 
-    def _teardown_this():
+    def _teardown_this() -> int:
         _stop_endpoint_logs()
         _atexit_endpoint_name["name"] = None
-        if not skip_teardown:
-            teardown(
-                workspace_id=workspace_id,
-                workspace_token=workspace_token,
-                endpoint_name=endpoint_name,
-            )
+        if skip_teardown:
+            return 0
+        return teardown(
+            workspace_id=workspace_id,
+            workspace_token=workspace_token,
+            endpoint_name=endpoint_name,
+        )
 
     _atexit_endpoint_name["name"] = endpoint_name
     try:
@@ -1351,6 +1378,11 @@ def run_one_workflow(
                     prefix="aifs2ens-e2e-", dir=artifact_dir
                 ),
             }
+        elif suite == "aurora_e2e":
+            pytest_extra_env = {
+                "QA_AURORA_E2E_ENABLED": "1",
+                "QA_AURORA_E2E_ARTIFACT_DIR": str(artifact_dir / "aurora-e2e"),
+            }
         old_env = os.environ.copy()
         os.environ.update(pytest_env_override)
         exit_code = 1
@@ -1373,9 +1405,11 @@ def run_one_workflow(
             _stop_endpoint_logs()
             capture_endpoint_logs_once(endpoint_name, endpoint_log_artifact)
 
-        return exit_code
     finally:
-        _teardown_this()
+        teardown_status = _teardown_this()
+    if suite == "aurora_e2e" and teardown_status:
+        return exit_code or teardown_status
+    return exit_code
 
 
 def _pytest_counts(artifact_dir: Path, workflow_id: str) -> str:
@@ -1430,6 +1464,7 @@ def main():
             "publication",
             "cfd_e2e",
             AIFS2ENS_E2E_SUITE,
+            "aurora_e2e",
             "full",
         ],
         default="smoke",
@@ -1437,7 +1472,8 @@ def main():
             "Test suite to run (pytest marker). 'publication' runs live "
             "object-store sync tests; 'cfd_e2e' runs the opt-in live "
             "PhysicsNeMo-CFD test; 'aifs2ens_e2e' runs the opt-in live "
-            "AIFS2ENS H100 test; 'full' runs without a marker filter."
+            "AIFS2ENS H100 test; 'aurora_e2e' runs the opt-in live Aurora "
+            "endpoint test; 'full' runs without a marker filter."
         ),
     )
     parser.add_argument(
@@ -1528,11 +1564,19 @@ def main():
         sys.exit("Error: --endpoint-log-interval must be greater than 0")
     if args.post_health_wait_secs < 0:
         sys.exit("Error: --post-health-wait-secs must be 0 or greater")
-    if args.suite in {"cfd_e2e", AIFS2ENS_E2E_SUITE}:
+    if args.suite in {"cfd_e2e", AIFS2ENS_E2E_SUITE, "aurora_e2e"}:
         if args.service != "rust":
             sys.exit(f"Error: --suite {args.suite} only supports --service rust.")
         if args.num_proc not in {0, 1}:
             sys.exit(f"Error: --suite {args.suite} requires --num-proc 0 or 1.")
+    if args.suite == "aurora_e2e":
+        enabled = os.environ.get("PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID", "").strip()
+        requested = [w.strip() for w in (args.workflows or "").split(",") if w.strip()]
+        if (enabled and enabled != AURORA_E2E_WORKFLOW_ID) or (
+            args.workflows is not None and requested != [AURORA_E2E_WORKFLOW_ID]
+        ):
+            parser.error(f"--suite aurora_e2e only supports {AURORA_E2E_WORKFLOW_ID}.")
+
     lustre_dir = args.lustre_dir
     if args.suite == AIFS2ENS_E2E_SUITE:
         for selection in (
@@ -1569,6 +1613,10 @@ def main():
     )
 
     container_envs = []
+    if args.suite == "aurora_e2e":
+        container_envs.append(
+            "PHYSICSNEMO_SERVE_EXECUTOR_CLASSES=earth2-cpu,earth2-gpu"
+        )
     enabled_plugin_id = os.environ.get(
         "PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID", ""
     ).strip()

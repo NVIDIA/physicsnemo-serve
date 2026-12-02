@@ -51,6 +51,7 @@ from plugin_runtime import (  # noqa: E402
     build_prepare_context,
     build_prior_result,
     build_raw_request,
+    check_synchronous_prepare_outcome,
     get_workflow_schema_source,
     load_plugin_manifest,
     load_plugin_module,
@@ -1353,9 +1354,8 @@ def build_run_local_plan(
         },
     ]
 
-    for role_name in _runtime_roles_for_pipeline(
-        stages, include_publish=include_publish
-    ):
+    runtime_roles = _runtime_roles_for_pipeline(stages, include_publish=include_publish)
+    for role_name in runtime_roles:
         processes.append(
             {
                 "name": role_name,
@@ -1374,6 +1374,36 @@ def build_run_local_plan(
                 },
             }
         )
+
+    if (
+        workflow_id == "e2s-aurora1p5-ensemble"
+        and "prepare" in runtime_roles
+        and os.environ.get("PHYSICSNEMO_SERVE_AURORA_SNAPSHOT_ROOT", "").strip()
+        and any(
+            os.environ.get(variable, "").strip()
+            for variable in (
+                "PHYSICSNEMO_SERVE_AURORA_ANALYSIS_TEMPLATE",
+                "PHYSICSNEMO_SERVE_AURORA_GRIB_TEMPLATES",
+            )
+        )
+    ):
+        runtime = manifest.get("runtime", {})
+        prepare_executor = str(
+            runtime.get("prepare_executor_class") or runtime.get("executor_class") or ""
+        ).strip()
+        prepare_runtime = python_runtime_envs.get(prepare_executor, {})
+        builder_script = str((runtime_plugin_root / "snapshot_builder.py").resolve())
+        for replica in range(2):
+            processes.append(
+                {
+                    "name": f"aurora-snapshot-builder-{replica}",
+                    "argv": [
+                        prepare_runtime.get("python_executable", sys.executable),
+                        builder_script,
+                    ],
+                    "env": {**shared_env, **prepare_runtime.get("env", {})},
+                }
+            )
 
     execute_executor_classes = ",".join(
         profile["executor_class"]
@@ -2430,6 +2460,7 @@ def _derive_run_local_execute_worker_profiles(
     profiles: list[dict[str, Any]] = []
     for index, payload in enumerate(probe_payloads):
         try:
+            payload["stage_context"]["resource_profile_probe"] = True
             result = _invoke_dev_hook("prepare", hook, payload)
             _merge_prepare_output(
                 payload, result, omit_null_updates=use_pnms_profile_rules
@@ -3207,6 +3238,7 @@ def _artifact_from_fixture(
 def _merge_prepare_output(
     payload: dict[str, Any], result: dict[str, Any], *, omit_null_updates: bool = False
 ) -> None:
+    check_synchronous_prepare_outcome(result)
     for key in (
         "operation",
         "parameters",

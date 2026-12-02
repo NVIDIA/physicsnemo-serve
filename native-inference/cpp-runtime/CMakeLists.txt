@@ -49,6 +49,8 @@ if(PNMIR_ENABLE_TENSORRT_EXACT)
     set(CMAKE_CUDA_ARCHITECTURES 90 CACHE STRING "CUDA architectures")
   endif()
   enable_language(CUDA)
+  # Keep the architecture list for CTest before Torch can replace it with OFF.
+  set(pnmir_tensorrt_exact_architectures "${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 
 set(

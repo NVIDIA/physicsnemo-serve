@@ -9,8 +9,10 @@ from pathlib import Path
 import shutil
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from model_builder.export import tensorrt_profiles as profiles
 from tensorrt_test_support import TensorRTPayloadFixture
 
 
@@ -20,7 +22,7 @@ from tensorrt_test_support import TensorRTPayloadFixture
 )
 class TensorRTPayloadTests(TensorRTPayloadFixture, unittest.TestCase):
     def test_plan_is_published_at_package_root_and_remains_portable(self):
-        self.assertEqual(self.build(), self.output.resolve())
+        self.assertEqual(self.build(capability=(8, 9)), self.output.resolve())
         manifest = json.loads((self.output / "model.json").read_text())
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["artifacts"][0]["path"], "model.plan")
@@ -30,7 +32,7 @@ class TensorRTPayloadTests(TensorRTPayloadFixture, unittest.TestCase):
         self.assertEqual(manifest["artifacts"][0]["precision"], "fp32")
         self.assertEqual(manifest["artifacts"][0]["target"], "cuda")
         self.assertEqual(manifest["artifacts"][0]["runtime_version"], "test-tensorrt")
-        self.assertEqual(manifest["producer"]["compute_capability"], "9.0")
+        self.assertEqual(manifest["producer"]["compute_capability"], "8.9")
         self.assertFalse(manifest["producer"]["tf32"])
         self.assertEqual(manifest["inputs"], self.contract[0])
         self.assertEqual(manifest["outputs"], self.contract[1])
@@ -68,6 +70,43 @@ class TensorRTPayloadTests(TensorRTPayloadFixture, unittest.TestCase):
     def test_baseline_rejects_silently_unused_plugin_libraries(self):
         with self.assertRaisesRegex(ValueError, "baseline.*plugin"):
             self.build(plugin_libraries={"exact_linear": "unused.so"})
+
+    def build_provider_package(self, capability):
+        profile = profiles.PROVIDER_DEFAULT_EXACT
+        libraries = {}
+        for name in profiles.plugin_names(profile):
+            path = self.root / (name + ".so")
+            path.write_bytes(b"test plugin")
+            libraries[name] = path
+        model = mock.Mock()
+        model.SerializeToString.return_value = b"rewritten ONNX"
+        self.onnx.load_model.return_value = model
+        self.trt.OnnxParser.return_value.parse = mock.Mock(return_value=True)
+        with (
+            mock.patch.object(self.module, "load_exact_plugins", return_value=([], {})),
+            mock.patch.object(self.module, "prepare_exact_graph", return_value={}),
+        ):
+            return self.build(
+                capability=capability, profile=profile, plugin_libraries=libraries
+            )
+
+    def test_provider_package_rejects_sm89_before_processing_onnx(self):
+        with self.assertRaisesRegex(ValueError, "requires the qualified sm90 stack"):
+            self.build_provider_package((8, 9))
+        self.onnx.load_model.assert_not_called()
+        self.builder.build_serialized_network.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_provider_package_accepts_sm90(self):
+        self.assertEqual(self.build_provider_package((9, 0)), self.output.resolve())
+        manifest = json.loads((self.output / "model.json").read_text())
+        self.assertEqual(manifest["producer"]["compute_capability"], "9.0")
+        self.assertEqual(
+            manifest["artifacts"][0]["correctness_profile"]["math_policy"][
+                "compute_capability"
+            ],
+            "9.0",
+        )
 
 
 if __name__ == "__main__":

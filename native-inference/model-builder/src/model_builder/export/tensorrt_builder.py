@@ -13,6 +13,7 @@ import torch
 from .exporter import _prepare_output_directory, _publish_output_directory
 from .onnx_importer import _graph_contract, _onnx_module
 from .tensorrt_profiles import (
+    PROVIDER_DEFAULT_EXACT,
     load_exact_plugins,
     plugin_names,
     prepare_exact_graph,
@@ -20,6 +21,7 @@ from .tensorrt_profiles import (
     required_operators,
     resolve_plugin_libraries,
     selection_metadata,
+    validate_provider_compute_capability,
 )
 
 
@@ -80,6 +82,8 @@ def build_tensorrt_package(
         raise RuntimeError("TensorRT compilation requires an available CUDA device")
     if device >= torch.cuda.device_count():
         raise ValueError(f"CUDA device index is out of range: {device}")
+    if profile == PROVIDER_DEFAULT_EXACT:
+        validate_provider_compute_capability(torch.cuda.get_device_capability(device))
 
     source = Path(onnx_path).expanduser().resolve()
     if not source.is_file():

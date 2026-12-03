@@ -37,7 +37,7 @@ class Custom final : public Workflow {
     const auto parameters = nlohmann::json::parse(request.parameters_json);
     const auto mode = parameters.value("mode", "");
     auto metadata = nlohmann::json{{"custom",true},{"initializations",initialized},
-      {"configuration",nlohmann::json::parse(configuration)}};
+      {"configuration",nlohmann::json::parse(configuration)},{"operation",context.operation()}};
     if (mode == "input-info") {
       const auto input = context.input_info(parameters.value("input_name","features"));
       if (input.path != context.input(parameters.value("input_name","features")))

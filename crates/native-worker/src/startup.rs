@@ -23,6 +23,8 @@ pub struct StartupInput {
 pub struct StartupCase {
     pub name: String,
     pub request: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     pub expected: Value,
     #[serde(default)]
     pub expected_artifacts: BTreeMap<String, ArtifactGolden>,
@@ -204,7 +206,10 @@ pub async fn replay(
             ingress_dir = Some(dir);
         }
         let mut completion = None;
-        let payload = json!({"parameters":case.request,"manifest_version":config.manifest_version,"request":{"content_type":if request_artifacts.is_empty(){"application/json"}else{"multipart/form-data"},"input_artifacts":request_artifacts}});
+        let mut payload = json!({"parameters":case.request,"manifest_version":config.manifest_version,"request":{"content_type":if request_artifacts.is_empty(){"application/json"}else{"multipart/form-data"},"input_artifacts":request_artifacts}});
+        if let Some(operation) = &case.operation {
+            payload["operation"] = json!(operation);
+        }
         let actual = crate::role::execute_workflow(
             &isolated,
             host,
@@ -299,8 +304,9 @@ mod tests {
     }
     struct FakeWorkflow;
     impl crate::host::NativeHost for FakeWorkflow {
-        fn run(&mut self, _: &str, _: &crate::host::Cancellation) -> Result<String> {
-            Ok(json!({"payload":{"output":[3,5]},"artifacts":[],"metadata":{}}).to_string())
+        fn run(&mut self, text: &str, _: &crate::host::Cancellation) -> Result<String> {
+            let request: Value = serde_json::from_str(text)?;
+            Ok(json!({"payload":{"output":[3,5],"operation":request["operation"]},"artifacts":[],"metadata":{}}).to_string())
         }
     }
     fn deployment(
@@ -334,6 +340,27 @@ mod tests {
         host.retire();
         host.shutdown(std::time::Duration::from_secs(1)).await;
     }
+    #[tokio::test]
+    async fn startup_replays_the_fixture_operation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut deployment = serde_json::to_value(deployment(
+            root.path(),
+            json!({"output":[3,5],"operation":"refine"}),
+        ))
+        .unwrap();
+        deployment["startup_cases"][0]["operation"] = json!("refine");
+        let config = serde_json::from_value(deployment).unwrap();
+        let host = crate::host::HostClient::spawn(|| Ok(FakeWorkflow))
+            .await
+            .unwrap();
+        let report = replay(&config, &host, json!({"status":"passed"}))
+            .await
+            .unwrap();
+        assert_eq!(report["workflow"]["status"], "passed");
+        host.retire();
+        host.shutdown(std::time::Duration::from_secs(1)).await;
+    }
+
     #[tokio::test]
     async fn startup_replays_production_validation_without_queue_publication() {
         let root = tempfile::tempdir().unwrap();

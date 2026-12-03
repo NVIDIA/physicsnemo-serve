@@ -1,3 +1,15 @@
+#[cfg(any(feature = "cpp", test))]
+use native_worker::registry::WorkerRegistration;
+#[cfg(any(feature = "cpp", test))]
+use std::time::Duration;
+#[cfg(any(feature = "cpp", test))]
+use tokio::time::Instant;
+
+#[cfg(any(feature = "cpp", test))]
+const HISTORY_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(feature = "cpp", test))]
+const HISTORY_STARTUP_PASSES: usize = 16;
+
 #[cfg(not(feature = "cpp"))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("native-worker requires --features cpp and a packaged native deployment")
@@ -16,7 +28,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "cpp")]
 async fn native_main() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
-    use native_worker::{deployment::RuntimeDeploymentConfig, registry::WorkerRegistration};
+    use native_worker::deployment::RuntimeDeploymentConfig;
     use serde_json::json;
     use std::sync::{
         Arc,
@@ -144,10 +156,12 @@ async fn native_main() -> anyhow::Result<()> {
                 ));
         }
     }
-    let startup_deadline = tokio::time::Instant::now()
-        + std::time::Duration::from_secs(config.startup_timeout_seconds());
-    let registration =
-        Arc::new(WorkerRegistration::acquire(qm.clone(), field, metadata, startup_deadline).await?);
+    let startup_deadline = Instant::now() + Duration::from_secs(config.startup_timeout_seconds());
+    let history_streams =
+        ["schedule", stream.as_str(), "release", "results"].map(|name| format!("{prefix}{name}"));
+    let (registration, mut history_cursor) =
+        register_worker(&qm, field, metadata, &history_streams, startup_deadline).await?;
+    let registration = Arc::new(registration);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (heartbeat_registry, heartbeat_shutdown) = (registration.clone(), shutdown_tx.clone());
     let heartbeat = tokio::spawn(async move {
@@ -182,6 +196,25 @@ async fn native_main() -> anyhow::Result<()> {
         signal_requested.store(true, Ordering::Release);
         let _ = signal_tx.send(true);
     });
+    let history_qm = qm.clone();
+    let history = tokio::spawn(async move {
+        let period = Duration::from_secs(15);
+        let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Some(next) = prune_worker_history(
+                &history_qm,
+                &history_streams,
+                history_cursor,
+                Instant::now() + HISTORY_CLEANUP_TIMEOUT,
+            )
+            .await
+            {
+                history_cursor = next;
+            }
+        }
+    });
     let result = serve(
         config,
         qm,
@@ -199,12 +232,66 @@ async fn native_main() -> anyhow::Result<()> {
     .await;
     signal.abort();
     heartbeat.abort();
+    history.abort();
     let cleanup = registration.release().await;
     if let Err(error) = &cleanup {
         tracing::error!(%error,"native registry cleanup failed");
     }
     result?;
     cleanup
+}
+
+#[cfg(any(feature = "cpp", test))]
+async fn register_worker(
+    qm: &scicomp_rq::QueueManager,
+    field: String,
+    metadata: serde_json::Value,
+    history_streams: &[String],
+    deadline: Instant,
+) -> anyhow::Result<(WorkerRegistration, u64)> {
+    let cleanup_deadline = deadline.min(Instant::now() + HISTORY_CLEANUP_TIMEOUT);
+    let mut cursor = prune_worker_history(qm, history_streams, 0, cleanup_deadline)
+        .await
+        .unwrap_or(0);
+    let mut passes = 1;
+    loop {
+        match WorkerRegistration::acquire(qm.clone(), field.clone(), metadata.clone(), deadline)
+            .await
+        {
+            Ok(registration) => return Ok((registration, cursor)),
+            Err(error)
+                if passes < HISTORY_STARTUP_PASSES
+                    && Instant::now() < cleanup_deadline
+                    && error
+                        .downcast_ref::<redis::RedisError>()
+                        .is_some_and(|error| error.code() == Some("OOM")) =>
+            {
+                let Some(next) =
+                    prune_worker_history(qm, history_streams, cursor, cleanup_deadline).await
+                else {
+                    return Err(error);
+                };
+                cursor = next;
+                passes += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(any(feature = "cpp", test))]
+async fn prune_worker_history(
+    qm: &scicomp_rq::QueueManager,
+    streams: &[String],
+    cursor: u64,
+    deadline: Instant,
+) -> Option<u64> {
+    match tokio::time::timeout_at(deadline, qm.prune_native_history(streams, cursor)).await {
+        Ok(Ok(next)) => return Some(next),
+        Ok(Err(error)) => tracing::warn!(%error, "native Redis history cleanup failed"),
+        Err(_) => tracing::warn!("native Redis history cleanup timed out"),
+    }
+    None
 }
 
 #[cfg(feature = "cpp")]
@@ -312,4 +399,104 @@ async fn serve(
         "native thread did not drain before shutdown deadline"
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../worker-runtime/tests/support/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn worker_registers_when_old_consumed_history_fills_redis() {
+        let (_redis, qm) = test_support::spawn_test_queue_manager("native startup under OOM").await;
+        let mut connection = qm.connection();
+        let stream = "test:execute";
+        let info: redis::InfoDict = redis::cmd("INFO")
+            .arg("memory")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let used_memory: u64 = info.get("used_memory").unwrap();
+        let _: () = redis::cmd("CONFIG")
+            .arg(("SET", "stream-node-max-entries", 1))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+
+        // With one entry per node, Redis budgets 100 nodes per approximate trim.
+        let old_entries = 180;
+        let payload = "x".repeat(16 * 1024);
+        for start in (1..=old_entries).step_by(20) {
+            let mut batch = redis::pipe();
+            for millis in start..start + 20 {
+                batch
+                    .cmd("XADD")
+                    .arg((stream, format!("{millis}-0"), "payload", &payload))
+                    .ignore();
+            }
+            let _: () = batch.query_async(&mut connection).await.unwrap();
+        }
+        let _: () = redis::pipe()
+            .cmd("XADD")
+            .arg((stream, "181-0", "payload", "pending"))
+            .ignore()
+            .cmd("XADD")
+            .arg((stream, "182-0", "payload", "undelivered"))
+            .ignore()
+            .cmd("XGROUP")
+            .arg(("CREATE", stream, "native", "180-0"))
+            .ignore()
+            .cmd("XREADGROUP")
+            .arg((
+                "GROUP", "native", "other", "COUNT", 1, "STREAMS", stream, ">",
+            ))
+            .ignore()
+            .cmd("CONFIG")
+            .arg(("SET", "maxmemory-policy", "noeviction"))
+            .ignore()
+            .cmd("CONFIG")
+            .arg(("SET", "maxmemory", used_memory + 512 * 1024))
+            .ignore()
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let error = redis::cmd("SET")
+            .arg(("oom-probe", "1"))
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some("OOM"), "{error}");
+
+        let (registration, _) = register_worker(
+            &qm,
+            "test:worker".into(),
+            json!({"workflow_id":"test","stream":stream}),
+            &[stream.to_owned()],
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("worker should register after reclaiming old history");
+        registration.check_ownership().await.unwrap();
+
+        let stats: redis::InfoDict = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let trims: String = stats.get("cmdstat_xtrim").unwrap();
+        assert!(trims.starts_with("calls=2,"), "{trims}");
+
+        let retained: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+            .arg((stream, "-", "+"))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let ids: Vec<_> = retained.ids.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["181-0", "182-0"]);
+        registration.release().await.unwrap();
+    }
 }

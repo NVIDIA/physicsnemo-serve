@@ -157,9 +157,11 @@ and invalid metadata fail before writes. This fences publication; it does not
 guarantee inference runs only once across process crashes.
 
 The completion state key derives from the source stream, group, and message ID.
-It deliberately has no expiry: deleting it before the source identity can no
-longer be retried would break deduplication. Operational retention must respect
-that horizon, and durability follows the deployment's Redis persistence policy.
+Active markers fence pending deliveries across worker replacement. Committed
+markers expire after two hours to cover completion retries and release
+qualification. An acknowledged delivery cannot publish again after its marker
+expires because it is no longer pending. Durability follows the deployment's
+Redis persistence policy.
 After reclaim, a new consumer can claim a new attempt; the old consumer cannot
 commit. A single consumer cannot replace its active token with a different one.
 

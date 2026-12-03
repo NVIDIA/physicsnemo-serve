@@ -145,6 +145,36 @@ int main() {
     check(roundtrip == floats, "raw tensor round trip changed values");
     rejects([&] { raw.run(request.dump()); }, "already exists");
 
+    auto bad_raw = request;
+    bad_raw["output_dir"] = (root / "rejected-raw-output").string();
+    std::string raw_rejection_errors;
+    const auto check_raw_rejection = [&](const std::string& expected) {
+      try {
+        const auto reply = raw.run_attempt(bad_raw.dump());
+        check(reply.request_rejected && reply.text.find(expected) != std::string::npos,
+              "unexpected reply: " + reply.text);
+      } catch (const std::exception& error) {
+        raw_rejection_errors += "\n" + expected + ": " + error.what();
+      }
+    };
+    bad_raw["parameters"]["values"]["artifact"] = "unadmitted";
+    check_raw_rejection("unknown admitted input");
+    bad_raw["parameters"]["values"]["artifact"] = "features";
+    write_raw({0,1,-1});
+    check_raw_rejection("raw tensor file byte count differs");
+    write_raw({0,1,-1,std::numeric_limits<float>::quiet_NaN()});
+    check_raw_rejection("model input must be finite");
+    check(raw_rejection_errors.empty(), "raw tensor request errors must return rejections:" + raw_rejection_errors);
+
+    bad_raw["inputs"]["features"] = (root / "missing.f32").string();
+    rejects([&] { raw.run_attempt(bad_raw.dump()); }, "admitted input/asset must be a regular file");
+    write_raw(floats);
+    auto valid_raw = request;
+    valid_raw["output_dir"] = (root / "next-raw-output").string();
+    const auto next_reply = raw.run_attempt(valid_raw.dump());
+    check(!next_reply.request_rejected && Json::parse(next_reply.text).at("metadata").at("session_load_count") == 1,
+          "resident session did not process the next valid raw request");
+
     auto multiple_manifest = manifest;
     multiple_manifest["outputs"] = Json::array({
       {{"name","a"},{"dtype","float32"},{"shape",{4}}},

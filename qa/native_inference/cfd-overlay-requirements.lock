@@ -1,0 +1,7 @@
+# Minimal provider overlay on the qualified native-qa CPython3.12/Linux image.
+# Install with --no-deps --require-hashes. Keep the distro VTK9.1 Python/C++ pair.
+pyvista==0.45.2 --hash=sha256:123fd795883b804734b49dd1f5b85a1d38c67bfba514719a5d689d17ff4901f3
+torch-geometric==2.8.0.post1 --hash=sha256:5d9841cbfa64eadc425e445767127d103dd52fdc5890548c6364986c9bc78029
+trimesh==4.6.9 --hash=sha256:b1938c3bea3a80ab419e269601f95c1d1c68d23573ab139c9bd75e450c2b7b4d
+fast-simplification==0.1.12 --hash=sha256:6b286c79fc7980a44d9e7ac0a62af6cd9867ae30a4a3eaa3040faae119212d35
+scooby==0.12.0 --hash=sha256:65dea5b32006ef554aea9e945032c0c448eaacada96078187681e24f0a2fe8fa

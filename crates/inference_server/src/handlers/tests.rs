@@ -45,7 +45,7 @@ outputs: {result_schema: schemas/result.json}
         .header("content-type", "multipart/form-data; boundary=boundary")
         .body(axum::body::Body::from(body))
         .unwrap();
-    let parsed = collect_multipart_plugin_request(&plugin, &root, request)
+    let parsed = collect_multipart_plugin_request(&plugin, &root, None, request)
         .await
         .unwrap();
     let staged = stage_pending_artifacts(root.clone(), "run-1", parsed.pending_files)

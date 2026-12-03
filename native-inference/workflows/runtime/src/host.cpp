@@ -44,8 +44,15 @@ namespace {
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
 namespace sdk = physicsnemo::inference;
+// Only validation of request data before dispatch can keep the executor warm.
+class RequestRejected : public std::invalid_argument {
+ public:
+  using std::invalid_argument::invalid_argument;
+};
+
+template <typename Error = std::invalid_argument>
 void require(bool value, const std::string& message) {
-  if (!value) throw std::invalid_argument(message);
+  if (!value) throw Error(message);
 }
 void cancelled(const std::function<bool()>& callback) {
   if (callback && callback()) throw std::runtime_error("native workflow cancelled");
@@ -72,18 +79,19 @@ std::size_t static_count(const sdk::TensorSpec& spec, std::size_t maximum) {
   require(bytes <= maximum, "tensor exceeds max_tensor_bytes: " + spec.name);
   return bytes / sizeof(float);
 }
+template <typename Error = std::invalid_argument>
 std::vector<float> json_values(const Json& value, const sdk::TensorSpec& spec,
                                std::size_t maximum) {
   const auto count = static_count(spec, maximum);
-  require(value.is_array() && value.size() == count, "tensor element count differs: " + spec.name);
+  require<Error>(value.is_array() && value.size() == count, "tensor element count differs: " + spec.name);
   std::vector<float> values;
   values.reserve(count);
   for (const auto& item : value) {
-    require(item.is_number() && !item.is_boolean(), "tensor values must be numeric: " + spec.name);
+    require<Error>(item.is_number() && !item.is_boolean(), "tensor values must be numeric: " + spec.name);
     const auto number = item.get<double>();
     const auto converted = static_cast<float>(number);
-    require(std::isfinite(number) && std::isfinite(converted),
-            "tensor values must be finite float32: " + spec.name);
+    require<Error>(std::isfinite(number) && std::isfinite(converted),
+                   "tensor values must be finite float32: " + spec.name);
     values.push_back(converted);
   }
   return values;
@@ -137,12 +145,16 @@ bool case_insensitive_output_directory(const fs::path& directory) {
 }
 #endif
 Json parse_request(const std::string& text, std::size_t maximum_json) {
-  require(text.size() <= maximum_json, "request exceeds max_json_bytes");
+  require<RequestRejected>(text.size() <= maximum_json, "request exceeds max_json_bytes");
   auto request = Json::parse(text);
-  require(request.is_object() && request.at("parameters").is_object(),
-          "request parameters must be an object");
+  require<RequestRejected>(request.is_object() && request.at("parameters").is_object(),
+                           "request parameters must be an object");
   const auto& request_id = request.at("request_id").get_ref<const std::string&>();
-  require(!request_id.empty() && request_id.size() <= 256, "invalid request_id");
+  require<RequestRejected>(!request_id.empty() && request_id.size() <= 256, "invalid request_id");
+  const auto operation = request.find("operation");
+  require<RequestRejected>(operation == request.end() ||
+                           (operation->is_string() && !operation->get_ref<const std::string&>().empty()),
+                           "invalid operation");
   const auto inputs = request.find("inputs");
   const auto metadata = request.find("input_metadata");
   require(inputs == request.end() || inputs->is_object(), "admitted inputs must be an object");
@@ -250,6 +262,7 @@ class Models {
     require(found != entries.end(), "unknown fixed model alias: " + alias);
     return found->second;
   }
+  template <typename NonfiniteInputError = std::invalid_argument>
   sdk::v1::Result infer(const std::string& alias, const std::vector<sdk::TensorView>& inputs) const {
     const auto& resident = get(alias);
     const auto& manifest = resident.model.manifest();
@@ -266,8 +279,9 @@ class Models {
               input.byte_size == count * sizeof(float) && input.data,
               "model input signature/element count differs: " + input.name);
       const auto* values = static_cast<const float*>(input.data);
-      require(std::all_of(values, values + count, [](float n) { return std::isfinite(n); }),
-              "model input must be finite: " + input.name);
+      require<NonfiniteInputError>(
+          std::all_of(values, values + count, [](float n) { return std::isfinite(n); }),
+          "model input must be finite: " + input.name);
       request.bind_input(input);
     }
     for (const auto& output : manifest.outputs) {
@@ -293,6 +307,15 @@ class Context::Impl {
   std::function<bool()> cancellation;
   const std::string* configuration;
   Json input_metadata;
+  std::string operation;
+
+  template <typename NonfiniteInputError = std::invalid_argument>
+  sdk::v1::Result infer(const std::string& alias, const std::vector<sdk::TensorView>& inputs) {
+    cancelled(cancellation);
+    auto result = models->infer<NonfiniteInputError>(alias, inputs);
+    cancelled(cancellation);
+    return result;
+  }
 };
 class InitializationContext::Impl {
  public:
@@ -316,12 +339,10 @@ void InitializationContext::check_cancelled() const { cancelled(*impl_->cancella
 const std::string& Context::configuration_json() const {
   return *impl_->configuration;
 }
+const std::string& Context::operation() const { return impl_->operation; }
 sdk::v1::Result Context::infer(const std::string& alias,
                               const std::vector<sdk::TensorView>& inputs) {
-  check_cancelled();
-  auto result = impl_->models->infer(alias, inputs);
-  check_cancelled();
-  return result;
+  return impl_->infer(alias, inputs);
 }
 const sdk::ModelManifest& Context::model(const std::string& alias) const {
   return impl_->models->get(alias).model.manifest();
@@ -598,7 +619,8 @@ class WorkflowHost::Impl {
     fs::create_directories(root);
     Context::Impl state{&models,request.value("inputs",Json::object()),assets,
                         fs::canonical(root),Json::array(),std::move(cancellation),&configuration,
-                        request.value("input_metadata",Json::object())};
+                        request.value("input_metadata",Json::object()),
+                        request.value("operation",std::string{"run"})};
     Context context(&state);
     Outcome outcome;
     if (workflow) outcome = workflow->run({request_id,request.at("parameters").dump()},context);
@@ -616,23 +638,33 @@ class WorkflowHost::Impl {
  private:
   Outcome tensor(const Json& parameters,Context& context) {
     const auto& manifest = context.model(model_alias);
-    require(parameters.size() == manifest.inputs.size(),"request fields must match tensor mapping exactly");
+    require<RequestRejected>(parameters.size() == manifest.inputs.size(),
+                             "request fields must match tensor mapping exactly");
     std::vector<sdk::OwnedTensor> owned;
     std::vector<sdk::TensorView> views;
     for (const auto& spec : manifest.inputs) {
       const auto& entry = mapping.at("inputs").at(spec.name);
-      const auto& value = parameters.at(entry.at("request_field").get<std::string>());
+      const auto& field = entry.at("request_field").get_ref<const std::string&>();
+      const auto parameter = parameters.find(field);
+      require<RequestRejected>(parameter != parameters.end(), "request missing tensor field: " + field);
+      const auto& value = *parameter;
       std::vector<std::byte> bytes;
       if (entry.at("codec") == "json-array-fp32")
-        bytes = bytes_of(json_values(value,spec,models.maximum));
+        bytes = bytes_of(json_values<RequestRejected>(value,spec,models.maximum));
       else {
         const auto count = static_count(spec,models.maximum);
-        require(value.is_object() && value.size() == 6 && value.at("dtype") == "float32" &&
-                value.at("shape") == Json(spec.shape) && value.at("byte_order") == "little" &&
-                value.at("layout") == "contiguous" && value.at("size_bytes") == count*sizeof(float),
-                "raw tensor descriptor differs from declared static FP32 contract");
-        const auto path = context.input(value.at("artifact").get<std::string>());
-        require(fs::file_size(path) == count*sizeof(float),"raw tensor file byte count differs");
+        require<RequestRejected>(
+            value.is_object() && value.size() == 6 && value.value("artifact", Json{}).is_string() &&
+            value.value("dtype", Json{}) == "float32" && value.value("shape", Json{}) == Json(spec.shape) &&
+            value.value("byte_order", Json{}) == "little" && value.value("layout", Json{}) == "contiguous" &&
+            value.value("size_bytes", Json{}) == count*sizeof(float),
+            "raw tensor descriptor differs from declared static FP32 contract");
+        const auto& artifact = value.at("artifact").get_ref<const std::string&>();
+        require<RequestRejected>(context.impl_->inputs.contains(artifact),
+                                 "unknown admitted input: " + artifact);
+        const auto path = context.input(artifact);
+        require<RequestRejected>(fs::file_size(path) == count*sizeof(float),
+                                 "raw tensor file byte count differs");
         bytes.resize(count*sizeof(float));
         std::ifstream stream(path,std::ios::binary);
         require(bool(stream.read(reinterpret_cast<char*>(bytes.data()),
@@ -659,7 +691,7 @@ class WorkflowHost::Impl {
         }
       }
     }
-    const auto result = context.infer(model_alias,views);
+    const auto result = context.impl_->infer<RequestRejected>(model_alias,views);
     Json payload = Json::object();
     bool primary_output = true;
     for (const auto& spec : manifest.outputs) {
@@ -699,6 +731,13 @@ WorkflowHost::~WorkflowHost() = default;
 std::string WorkflowHost::self_test(std::function<bool()> callback) { return impl_->self_test(callback); }
 std::string WorkflowHost::run(const std::string& text,std::function<bool()> callback) {
   return impl_->run(text,std::move(callback));
+}
+WorkflowReply WorkflowHost::run_attempt(const std::string& text,std::function<bool()> callback) {
+  try {
+    return {run(text,std::move(callback)), false};
+  } catch (const RequestRejected& error) {
+    return {error.what(), true};
+  }
 }
 void detail::CliOutputPaths::validate(const WorkflowHost& host, const std::string& request,
                                       const fs::path& result, const fs::path& startup) {

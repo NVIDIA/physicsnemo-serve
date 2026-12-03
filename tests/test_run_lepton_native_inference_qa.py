@@ -240,15 +240,66 @@ def test_keep_job_still_captures_diagnostics_after_cancellation(tmp_path, monkey
     assert (tmp_path / "unit-run/job.log").is_file()
 
 
-def test_timeout_stops_job_and_leaves_diagnostics(tmp_path, monkeypatch):
-    args = args_for(tmp_path, monkeypatch, "--job-timeout", "1")
-    calls = fake_job(monkeypatch, args, state="Running")
-    times = iter([0, 0, 0, 2])
-    monkeypatch.setattr(qa.time, "monotonic", lambda: next(times))
-    monkeypatch.setattr(qa.time, "sleep", lambda _: None)
-    assert qa.run(args) == 1
-    assert [call[1] for call in calls][-3:] == ["stop", "log", "remove"]
-    assert (tmp_path / "unit-run/job.log").is_file()
+@pytest.mark.parametrize(
+    ("states", "node_response", "placement_timeout_state"),
+    [
+        (["Queueing", "Queueing"], (0, "Job Nodes:\n[]\n"), "Queueing"),
+        (["Awaiting", "Awaiting"], (0, "Job Nodes:\n[]\n"), "Awaiting"),
+        (["Starting", "Starting"], (0, "Job Nodes:\n[]\n"), "Starting"),
+        (["Starting", "Starting"], (0, 'Job Nodes:\n["node-1"]\n'), None),
+        (["Queueing", "Queueing"], (1, "Job Nodes:\n[]\n"), None),
+        (["Queueing", "Queueing"], (0, "No recognizable output"), None),
+        (["Running", "Running"], None, None),
+        (["Running", "Queueing"], None, None),
+        (["Queueing", "Unknown"], None, None),
+    ],
+)
+def test_timeout_stops_job_and_leaves_diagnostics(
+    tmp_path, monkeypatch, states, node_response, placement_timeout_state
+):
+    args = args_for(tmp_path, monkeypatch, "--job-timeout", "2", "--poll-interval", "1")
+    calls = []
+    polls = iter(states)
+    now = 0
+
+    def fake(command, **kwargs):
+        calls.append(command)
+        action = command[1]
+        if action == "create":
+            return 0, "ID: native-job-123"
+        if action == "get":
+            state = next(polls)
+            if state == "Unknown":
+                return 1, "Could not get job"
+            return 0, json.dumps({"status": {"state": state}})
+        if action == "nodes":
+            assert command == ["job", "nodes", "-i", "native-job-123"]
+            assert node_response is not None
+            return node_response
+        if action == "log":
+            return 0, job_log(passed_report())
+        return 0, ""
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(qa, "lep", fake)
+    monkeypatch.setattr(qa.time, "monotonic", lambda: now)
+    monkeypatch.setattr(qa.time, "sleep", sleep)
+    assert qa.run(args, pinned_node_id="node-1") == 1
+    cleanup = ["stop", "log", "remove"]
+    if node_response is not None:
+        cleanup.insert(0, "nodes")
+    assert [call[1] for call in calls][-len(cleanup) :] == cleanup
+    evidence = tmp_path / "unit-run"
+    assert (evidence / "job.log").is_file()
+    summary = json.loads((evidence / "summary.json").read_text())
+    assert summary.get("placement_timeout_state") == placement_timeout_state
+    assert summary["error"] == {
+        "type": "TimeoutError",
+        "message": "Lepton native QA job timed out",
+    }
 
 
 def test_create_unknown_outcome_removes_only_its_unique_job_name(tmp_path, monkeypatch):
@@ -298,6 +349,17 @@ def test_invalid_requests_fail_before_launch(tmp_path, monkeypatch, extra):
     args = args_for(tmp_path, monkeypatch, *extra)
     with pytest.raises(ValueError):
         qa.validate_args(args)
+
+
+def test_default_parser_preserves_smoke_default_and_provider_profile(
+    tmp_path, monkeypatch
+):
+    assert args_for(tmp_path, monkeypatch).profile == "smoke"
+    args = args_for(tmp_path, monkeypatch, "--profile", "provider")
+    qa.validate_args(args)
+    command = qa.build_job_command(args, "unit-name")
+    runner = shlex.split(command[-1])
+    assert runner[runner.index("--profile") + 1] == "provider"
 
 
 def test_full_profile_forwards_mounted_manifest(tmp_path, monkeypatch):

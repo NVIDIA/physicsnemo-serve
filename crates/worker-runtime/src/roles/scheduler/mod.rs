@@ -545,6 +545,14 @@ impl SchedulerRole {
                     "memory_mb".to_string(),
                     serde_json::Value::Number(payload.memory_mb.into()),
                 );
+                if let Some(uuid) = &gpu_target.device_uuid {
+                    map.insert(
+                        "resource_device_uuid".to_string(),
+                        serde_json::Value::String(uuid.clone()),
+                    );
+                } else {
+                    map.remove("resource_device_uuid");
+                }
                 let should_inject_resource_profile = map
                     .get("resource_profile")
                     .is_none_or(serde_json::Value::is_null);

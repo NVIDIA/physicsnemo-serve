@@ -31,6 +31,7 @@ from plugin_runtime import (  # noqa: E402
     build_prepare_context,
     build_prior_result,
     build_raw_request,
+    check_synchronous_prepare_outcome,
     legacy_artifacts_from_outputs,
     load_plugin_manifest,
     load_plugin_module,
@@ -247,6 +248,7 @@ def run_plugin(
         next_stage_id = current_stage.get("next")
         if phase == "prepare":
             result = _invoke_phase(module, workflow_id, phase, payload)
+            check_synchronous_prepare_outcome(result)
             for field in PREPARE_FIELDS:
                 if field in result:
                     payload[field] = result[field]

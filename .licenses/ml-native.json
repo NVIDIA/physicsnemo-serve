@@ -112,6 +112,26 @@
       }
     },
     {
+      "name": "Microsoft Aurora",
+      "version": "2.0.1",
+      "homepage": "https://github.com/microsoft/aurora",
+      "license": "MIT",
+      "copyright": "Copyright (c) Microsoft Corporation.",
+      "distribution_role": "Separately installed microsoft-aurora Python implementation used by the Earth2Studio Aurora workflow. Distributions containing the installed package retain the wheel's MIT license and copyright notice.",
+      "version_evidence": [
+        "packaging/physicsnemo-serve-cmd/external-runtime/requirements-e2s.lock",
+        "Dockerfile.physicsnemo-serve.scicomp-rust-slim"
+      ],
+      "sources": [
+        "https://pypi.org/project/microsoft-aurora/2.0.1/"
+      ],
+      "notice_reference": {
+        "path": ".licenses/licenses.txt",
+        "component": "Microsoft Aurora",
+        "version": "2.0.1"
+      }
+    },
+    {
       "name": "NVIDIA-PhysicsNeMo",
       "version": "2.1.1, 2.2.2",
       "homepage": "https://github.com/NVIDIA/physicsnemo",

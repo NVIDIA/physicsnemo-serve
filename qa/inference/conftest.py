@@ -204,6 +204,10 @@ def pytest_configure(config):
         "markers",
         "cfd_e2e: opt-in live PhysicsNeMo-CFD GPU workflow test",
     )
+    config.addinivalue_line(
+        "markers",
+        "aurora_e2e: opt-in live Aurora GPU endpoint test",
+    )
 
     pathlib.Path("reports").mkdir(exist_ok=True)
     pathlib.Path("logs").mkdir(exist_ok=True)

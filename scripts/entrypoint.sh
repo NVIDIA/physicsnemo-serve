@@ -354,6 +354,34 @@ environment=RUST_LOG="$LOG_LEVEL",REDIS_URL="$REDIS_URL",QUEUE_CONFIG="$QUEUE_CO
 EOF
             programs_added=$((programs_added + 1))
             log "  + $prepare_display_name (priority=40)"
+
+            local aurora_launcher="/app/scripts/aurora_snapshot_launcher.py"
+            if "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" "$aurora_launcher" "$WORKER_RUNTIME_CONFIG" --probe; then
+                cat >> "$SUPERVISORD_CONF" << EOF
+
+[program:aurora-snapshot-builder]
+command="$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" "$aurora_launcher" "$WORKER_RUNTIME_CONFIG"
+directory=/app
+numprocs=2
+process_name=%(program_name)s-%(process_num)d
+autostart=true
+autorestart=true
+startsecs=5
+startretries=3
+stopwaitsecs=30
+stopsignal=TERM
+stopasgroup=true
+killasgroup=true
+priority=40
+redirect_stderr=true
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+EOF
+                programs_added=$((programs_added + 1))
+                log "  + Aurora snapshot builders (2 processes, priority=40)"
+            elif [[ $? -ne 1 ]]; then
+                die "Could not configure Aurora snapshot builder"
+            fi
         else
             log "WARNING: no prepare worker binary available (worker-runtime)"
         fi

@@ -22,6 +22,7 @@ on:
         options:
           - all
           - cicd
+          - aurora_e2e
           - crps
           - benchmark
           - parity
@@ -104,10 +105,12 @@ jobs:
 
       - name: Parse command
         id: parse
+        env:
+          DISPATCH_SUITE: ${{ inputs.suite }}
+          COMMENT: ${{ github.event.comment.body }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            SUITE="${{ inputs.suite }}"
-            case "$SUITE" in
+            case "$DISPATCH_SUITE" in
               all)
                 echo "run_cicd=true" >> "$GITHUB_OUTPUT"
                 echo "run_crps=true" >> "$GITHUB_OUTPUT"
@@ -116,6 +119,12 @@ jobs:
                 ;;
               cicd)
                 echo "run_cicd=true" >> "$GITHUB_OUTPUT"
+                echo "run_crps=false" >> "$GITHUB_OUTPUT"
+                echo "run_benchmark=false" >> "$GITHUB_OUTPUT"
+                echo "run_parity=false" >> "$GITHUB_OUTPUT"
+                ;;
+              aurora_e2e)
+                echo "run_cicd=false" >> "$GITHUB_OUTPUT"
                 echo "run_crps=false" >> "$GITHUB_OUTPUT"
                 echo "run_benchmark=false" >> "$GITHUB_OUTPUT"
                 echo "run_parity=false" >> "$GITHUB_OUTPUT"
@@ -148,7 +157,6 @@ jobs:
             # this workflow_run fires. Keep parity as manual-only.
             echo "run_parity=false" >> "$GITHUB_OUTPUT"
           else
-            COMMENT="${{ github.event.comment.body }}"
             RUN_CICD=false
             RUN_CRPS=false
             RUN_BENCHMARK=false
@@ -192,9 +200,15 @@ jobs:
 
       - name: Determine image tag
         id: image
+        env:
+          DISPATCH_IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.image_tag }}"
+            TAG="$DISPATCH_IMAGE_TAG"
+            if [[ ! "$TAG" =~ ^[a-zA-Z0-9_./:@-]+$ ]]; then
+              echo "::error::Provide a Docker image tag or full image reference"
+              exit 1
+            fi
           elif [[ "${{ github.event_name }}" == "workflow_run" ]]; then
             SHORT_SHA=$(echo "${{ github.event.workflow_run.head_sha }}" | cut -c1-7)
             TAG="sha-${SHORT_SHA}"
@@ -229,12 +243,15 @@ jobs:
             set_status pending "Lepton QA (parity)" "Queued"
           fi
 
-  # ─── CICD: deploy → pytest → teardown ──────────────────────────────
+  # ─── Endpoint QA: deploy → pytest → teardown ───────────────────────
   cicd:
-    name: Lepton QA (cicd)
+    name: Lepton QA (${{ github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e' && 'aurora_e2e' || 'cicd' }})
     needs: [gate]
     runs-on: linux-amd64-cpu4
-    if: always() && needs.gate.result == 'success' && needs.gate.outputs.run_cicd == 'true'
+    if: >-
+      always() && needs.gate.result == 'success' &&
+      (needs.gate.outputs.run_cicd == 'true' ||
+       (github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e'))
     steps:
       - uses: actions/checkout@v4
         with:
@@ -247,7 +264,7 @@ jobs:
           uv tool install leptonai
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run CICD tests
+      - name: Run endpoint tests
         env:
           LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
           LEPTON_WORKSPACE_ID: ${{ secrets.LEPTON_WORKSPACE_ID }}
@@ -259,17 +276,28 @@ jobs:
           IMAGE_NAME: ${{ secrets.NGC_IMAGE }}
           PULL_SECRET: ${{ secrets.PULL_SECRET }}
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
+          IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
+          QA_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e' && 'aurora_e2e' || 'cicd' }}
         run: |
-          IMAGE_TAG="${{ needs.gate.outputs.image_tag }}"
           if [[ "$IMAGE_TAG" == *"/"* ]]; then
             FULL_IMAGE="$IMAGE_TAG"
           else
-            FULL_IMAGE="${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}:${IMAGE_TAG}"
+            FULL_IMAGE="$DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
           fi
           uv run --extra qa python -u qa/scripts/run_qa.py \
             --service rust \
             --image-tag "$FULL_IMAGE" \
-            --suite cicd
+            --suite "$QA_SUITE"
+
+      - name: Preserve Aurora QA evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurora-endpoint-qa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/endpoint-logs/*.log
+            artifacts/pytest-results/*.xml
+            artifacts/aurora-e2e/*/*.json
 
   # ─── CRPS: deploy baseline + candidate, compare ────────────────────
   crps:

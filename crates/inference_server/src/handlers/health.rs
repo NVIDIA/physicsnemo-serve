@@ -15,7 +15,29 @@ pub async fn healthz() -> &'static str {
 pub async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
     if let Some(expected) = &state.native_runtime {
         let native = match expected {
-            Ok(expected) => crate::native_readiness::probe(&state, expected).await,
+            Ok(expected) => {
+                let requires_upload = match state
+                    .workflow_registry
+                    .read()
+                    .await
+                    .contracts
+                    .get(&expected.workflow_id)
+                {
+                    Some(contract) => expected
+                        .check_contract(contract)
+                        .map(|()| native_readiness::requires_upload(&contract.plugin.manifest)),
+                    None if expected.has_public_contract() => Err(anyhow::anyhow!(
+                        "workflow is missing from the registry for the native public contract"
+                    )),
+                    None => Ok(false),
+                };
+                match requires_upload {
+                    Ok(required) => {
+                        native_readiness::probe_with_upload_check(&state, expected, required).await
+                    }
+                    Err(error) => native_readiness::unavailable(error.to_string()),
+                }
+            }
             Err(error) => crate::native_readiness::unavailable(error.clone()),
         };
         let ready = native["ready"] == true;

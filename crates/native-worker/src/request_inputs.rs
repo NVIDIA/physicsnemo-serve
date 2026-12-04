@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, io::ErrorKind, path::Path};
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
@@ -30,8 +30,30 @@ pub(crate) struct OwnedInputs {
 }
 impl OwnedInputs {
     fn create(root: std::path::PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(root.parent().context("attempt input parent")?)?;
-        std::fs::create_dir(&root)?;
+        let run = root.parent().context("attempt input parent")?;
+        std::fs::create_dir_all(run.parent().context("run input parent")?)?;
+        loop {
+            match std::fs::create_dir(run) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    match std::fs::symlink_metadata(run) {
+                        Ok(metadata) => {
+                            ensure!(metadata.is_dir(), "invalid native input run directory")
+                        }
+                        Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+            // Cleanup can remove the empty run directory before creation of the
+            // attempt. Retry while keeping attempt creation exclusive.
+            match std::fs::create_dir(&root) {
+                Ok(()) => break,
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let owned = Self {
             root,
             #[cfg(target_os = "linux")]
@@ -45,19 +67,33 @@ impl OwnedInputs {
 impl Drop for OwnedInputs {
     fn drop(&mut self) {
         match std::fs::remove_dir_all(&self.root) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
                 tracing::warn!(path=%self.root.display(),%error,"failed to remove admitted attempt inputs");
             }
             _ => {
                 #[cfg(target_os = "linux")]
                 if let Some(marker) = &self.owner_marker
                     && let Err(error) = std::fs::remove_file(marker)
-                    && error.kind() != std::io::ErrorKind::NotFound
+                    && error.kind() != ErrorKind::NotFound
                 {
                     tracing::warn!(path=%marker.display(),%error,"failed to remove attempt input owner");
                 }
+                if let Some(run) = self.root.parent() {
+                    remove_empty_run_dir(run);
+                }
             }
         }
+    }
+}
+
+fn remove_empty_run_dir(run: &Path) {
+    if let Err(error) = std::fs::remove_dir(run)
+        && !matches!(
+            error.kind(),
+            ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+        )
+    {
+        tracing::warn!(path=%run.display(),%error,"failed to remove empty native input run directory");
     }
 }
 
@@ -516,23 +552,34 @@ mod restart_cleanup {
         }
         for run in fs::read_dir(inputs)? {
             let run = run?;
-            if !run.file_name().to_str().is_some_and(is_run_key) || !run.file_type()?.is_dir() {
+            if !run.file_name().to_str().is_some_and(is_run_key) {
                 continue;
             }
-            for marker in fs::read_dir(run.path())? {
+            let run_path = run.path();
+            let markers = match run.file_type() {
+                Ok(kind) if kind.is_dir() => fs::read_dir(&run_path),
+                Ok(_) => continue,
+                Err(error) => Err(error),
+            };
+            let markers = match markers {
+                Ok(markers) => markers,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for marker in markers {
                 let marker = marker?;
                 let name = marker.file_name();
                 let Some(attempt) = name.to_str().and_then(|name| name.strip_suffix(".owner"))
                 else {
                     continue;
                 };
-                if !is_attempt(attempt) || !marker.file_type()?.is_file() {
+                if !is_attempt(attempt) || !marker.file_type().is_ok_and(|kind| kind.is_file()) {
                     continue;
                 }
                 if !read_marker(&marker.path()).is_some_and(|owner| owner.stopped_in(current)) {
                     continue;
                 }
-                let root = run.path().join(attempt);
+                let root = run_path.join(attempt);
                 match fs::symlink_metadata(&root) {
                     Ok(metadata) if metadata.is_dir() => {
                         if let Err(error) = fs::remove_dir_all(&root) {
@@ -549,6 +596,7 @@ mod restart_cleanup {
                     tracing::warn!(path=%marker.path().display(),%error,"failed to remove abandoned input owner");
                 }
             }
+            super::remove_empty_run_dir(&run_path);
         }
         Ok(())
     }
@@ -608,6 +656,11 @@ mod restart_cleanup {
                 pid_namespace: current.pid_namespace,
                 pid: sleeper.0.id(),
             };
+            let orphan_only_run = run.with_file_name("c".repeat(64));
+            fs::create_dir(&orphan_only_run).unwrap();
+            write_attempt(&orphan_only_run, Some(&previous));
+            let empty_run = run.with_file_name("d".repeat(64));
+            fs::create_dir(&empty_run).unwrap();
             let orphan = write_attempt(&run, Some(&previous));
             let live = write_attempt(&run, Some(&current));
             let foreign = write_attempt(
@@ -629,7 +682,10 @@ mod restart_cleanup {
             let outside = temp.path().join("outside");
             fs::create_dir(&outside).unwrap();
             let external = write_attempt(&outside, Some(&previous));
-            symlink(&outside, run.with_file_name("b".repeat(64))).unwrap();
+            let linked_run = run.with_file_name("b".repeat(64));
+            symlink(&outside, &linked_run).unwrap();
+            let linked_run_attempt = linked_run.join(uuid::Uuid::new_v4().to_string());
+            assert!(super::super::OwnedInputs::create(linked_run_attempt).is_err());
             let linked_attempt = run.join(uuid::Uuid::new_v4().to_string());
             symlink(&external, &linked_attempt).unwrap();
             write_owner(&linked_attempt, &previous);
@@ -645,16 +701,23 @@ mod restart_cleanup {
                 orphan.exists(),
                 "an earlier live process still owns its data"
             );
+            assert!(orphan_only_run.is_dir());
+            assert!(
+                !empty_run.exists(),
+                "historical empty run was not reclaimed"
+            );
             sleeper.0.kill().unwrap();
             assert_eq!(sleeper.0.wait().unwrap().signal(), Some(libc::SIGKILL));
 
             sweep(temp.path(), &current).unwrap();
             assert!(!orphan.exists(), "SIGKILL must not strand the attempt copy");
             assert!(!orphan.with_extension(OWNER_EXTENSION).exists());
+            assert!(!orphan_only_run.exists(), "reclamation left an empty run");
             assert!(live.join("tensor").is_file());
             assert!(foreign.join("tensor").is_file());
             assert!(legacy.join("tensor").is_file());
             assert!(incomplete.join("tensor").is_file());
+            assert!(linked_run.is_symlink());
             assert!(linked_attempt.is_symlink());
             assert!(linked_marker.join("tensor").is_file());
             assert!(external.join("tensor").is_file());
@@ -665,15 +728,19 @@ mod restart_cleanup {
         #[test]
         fn ordinary_drop_cleans_the_marker_and_marker_conflicts_keep_admission_working() {
             let temp = tempfile::tempdir().unwrap();
-            let attempt = temp.path().join(uuid::Uuid::new_v4().to_string());
+            let run = temp
+                .path()
+                .join(".cache/native-inputs")
+                .join("a".repeat(64));
+            let attempt = run.join(uuid::Uuid::new_v4().to_string());
             let marker = attempt.with_extension(OWNER_EXTENSION);
             let owned = super::super::OwnedInputs::create(attempt.clone()).unwrap();
             assert_eq!(owned.root, attempt);
             assert_eq!(read_marker(&marker).unwrap().pid, std::process::id());
             drop(owned);
-            assert!(!attempt.exists());
-            assert!(!marker.exists());
+            assert!(!run.exists());
 
+            fs::create_dir(&run).unwrap();
             fs::write(&marker, b"existing marker").unwrap();
             let owned = super::super::OwnedInputs::create(attempt.clone()).unwrap();
             assert_ne!(owned.root, attempt);
@@ -684,5 +751,31 @@ mod restart_cleanup {
             assert!(!unmarked.exists());
             assert_eq!(fs::read(marker).unwrap(), b"existing marker");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OwnedInputs;
+    use std::fs;
+
+    #[test]
+    fn dropping_inputs_prunes_only_the_last_attempts_run_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = temp
+            .path()
+            .join(".cache/native-inputs")
+            .join("a".repeat(64));
+        let first = OwnedInputs::create(run.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        let second = OwnedInputs::create(run.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        let tensor = second.root.join("tensor");
+        fs::write(&tensor, b"admitted bytes").unwrap();
+        assert!(OwnedInputs::create(second.root.clone()).is_err());
+
+        drop(first);
+        assert_eq!(fs::read(tensor).unwrap(), b"admitted bytes");
+        drop(second);
+        assert!(!run.exists());
+        assert!(run.parent().unwrap().is_dir());
     }
 }

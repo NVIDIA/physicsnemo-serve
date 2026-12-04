@@ -135,7 +135,12 @@ and NVML discovery still use the existing scheduler's error handling.
 Redis fences each attempt by the source delivery, consumer and attempt token.
 Completion atomically publishes the outcome, releases the original reservation
 and acknowledges the delivery. Durable markers resolve lost completion replies
-without executing again. Uncertain claims or commits retire the worker and leave
+without executing again. Committed markers expire after two hours. The native
+worker periodically trims older history from its schedule, execute, release,
+and results queues. This window covers release qualification jobs that inspect
+Redis history at the end of the run. Trimming stays behind every consumer
+group's delivery and pending boundaries and requires Redis 6.2 or later.
+Uncertain claims or commits retire the worker and leave
 the delivery pending for recovery. Deterministically malformed dispatch metadata
 retains the engine's quarantine behavior.
 

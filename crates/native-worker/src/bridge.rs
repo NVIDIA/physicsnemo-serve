@@ -1,4 +1,4 @@
-use crate::host::{Cancellation, NativeHost};
+use crate::host::{Cancellation, NativeHost, RequestRejected};
 use crate::request::ExecutionRequest;
 use anyhow::Result;
 
@@ -25,6 +25,10 @@ mod ffi {
         air_density: f64,
         stream_velocity: f64,
     }
+    struct WorkflowReply {
+        text: String,
+        request_rejected: bool,
+    }
     extern "Rust" {
         type Cancellation;
         fn is_cancelled(self: &Cancellation) -> bool;
@@ -39,7 +43,7 @@ mod ffi {
             self: Pin<&mut CxxRunner>,
             request_json: &str,
             cancellation: &Cancellation,
-        ) -> Result<String>;
+        ) -> Result<WorkflowReply>;
         fn run(
             self: Pin<&mut CxxRunner>,
             request: &RunnerRequest,
@@ -140,10 +144,14 @@ impl NativeHost for CppHost {
     }
     fn run(&mut self, request_json: &str, cancellation: &Cancellation) -> Result<String> {
         if self.workflow {
-            return Ok(self
+            let reply = self
                 .runner
                 .pin_mut()
-                .run_workflow(request_json, cancellation)?);
+                .run_workflow(request_json, cancellation)?;
+            if reply.request_rejected {
+                return Err(RequestRejected(reply.text).into());
+            }
+            return Ok(reply.text);
         }
         let request: ExecutionRequest = serde_json::from_str(request_json)?;
         Ok(self.runner.pin_mut().run(

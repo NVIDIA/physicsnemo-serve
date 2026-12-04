@@ -6,6 +6,7 @@
 //! HTTP request handlers for manifest-driven plugins.
 
 use crate::artifact_store::ArtifactStore;
+use crate::native_readiness;
 use crate::plugin_registry::{PluginReadinessReport, RegisteredPlugin};
 use crate::redis_ops::RedisService;
 use crate::run_envelope::{ArtifactRef, RunEnvelope, RunRequest};
@@ -51,12 +52,13 @@ struct PendingUploadedFile {
     sha256: Option<String>,
 }
 
-struct ParsedPluginRequest {
+struct ParsedPluginRequest<'a> {
     content_type: String,
     operation: String,
     raw_fields: Value,
     parameters: Value,
     pending_files: Vec<PendingUploadedFile>,
+    artifact_dir: &'a StdPath,
 }
 
 async fn cleanup_pending_uploads(pending_files: &[PendingUploadedFile]) {
@@ -185,20 +187,32 @@ pub async fn get_workflow_schema(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> (StatusCode, Json<Value>) {
-    match get_contract_or_404(&state, &name).await {
-        Ok(contract) => match contract.schema_contract {
-            Ok(mut schema_contract) => {
-                if let Some(Ok(native)) = &state.native_runtime
-                    && native.workflow_id == name
-                {
-                    schema_contract["public_contract_digest"] =
-                        json!(native.public_contract_digest);
-                }
-                (StatusCode::OK, Json(schema_contract))
+    let contract = match get_contract_or_404(&state, &name).await {
+        Ok(contract) => contract,
+        Err(response) => return response,
+    };
+    let native = match &state.native_runtime {
+        Some(Ok(native)) if native.workflow_id == name => {
+            if native.has_public_contract()
+                && let Err(error) = native.check_contract(&contract)
+            {
+                return native_not_ready_response(&contract.plugin, error);
             }
-            Err(err) => workflow_schema_error_response(err),
-        },
-        Err(e) => e,
+            Some(native)
+        }
+        Some(Err(error)) if contract.plugin.manifest.runtime.kind == "cpp" => {
+            return native_not_ready_response(&contract.plugin, anyhow::anyhow!("{error}"));
+        }
+        _ => None,
+    };
+    match contract.schema_contract {
+        Ok(mut schema_contract) => {
+            if let Some(native) = native {
+                schema_contract["public_contract_digest"] = json!(native.public_contract_digest);
+            }
+            (StatusCode::OK, Json(schema_contract))
+        }
+        Err(err) => workflow_schema_error_response(err),
     }
 }
 
@@ -209,33 +223,32 @@ pub async fn get_workflow_readiness(
 ) -> (StatusCode, Json<Value>) {
     match get_contract_or_404(&state, &name).await {
         Ok(contract) => {
-            let is_native = contract.plugin.manifest.runtime.kind == "cpp";
+            let deployment = native_readiness::deployment_for_contract(&state, &contract);
             let mut response =
                 build_plugin_readiness_contract(&contract.plugin, contract.readiness);
-            if is_native {
-                let native = match &state.native_runtime {
-                    Some(Ok(expected)) if expected.workflow_id == name => {
-                        crate::native_readiness::probe(&state, expected).await
-                    }
-                    Some(Err(error)) => crate::native_readiness::unavailable(error.clone()),
-                    _ => crate::native_readiness::unavailable(
-                        "no matching native deployment is configured",
-                    ),
-                };
-                let ready = response["readiness"]["ready"] == true && native["ready"] == true;
-                response["readiness"]["ready"] = json!(ready);
-                response["native"] = native;
-                (
-                    if ready {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    },
-                    Json(response),
-                )
-            } else {
-                (StatusCode::OK, Json(response))
-            }
+            let native = match deployment {
+                Ok(Some(expected)) => {
+                    native_readiness::probe_with_upload_check(
+                        &state,
+                        expected,
+                        native_readiness::requires_upload(&contract.plugin.manifest),
+                    )
+                    .await
+                }
+                Ok(None) => return (StatusCode::OK, Json(response)),
+                Err(error) => native_readiness::unavailable(error.to_string()),
+            };
+            let ready = response["readiness"]["ready"] == true && native["ready"] == true;
+            response["readiness"]["ready"] = json!(ready);
+            response["native"] = native;
+            (
+                if ready {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                Json(response),
+            )
         }
         Err(e) => e,
     }
@@ -428,11 +441,12 @@ fn parse_multipart_scalar(value: &str) -> Value {
     serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
 }
 
-async fn collect_multipart_plugin_request(
+async fn collect_multipart_plugin_request<'a>(
     plugin: &RegisteredPlugin,
-    artifact_root: &StdPath,
+    mut artifact_dir: &'a StdPath,
+    native: Option<&'a native_readiness::NativeExpectation>,
     request: Request,
-) -> Result<ParsedPluginRequest, (StatusCode, Json<Value>)> {
+) -> Result<ParsedPluginRequest<'a>, (StatusCode, Json<Value>)> {
     let mut multipart = Multipart::from_request(request, &()).await.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -496,7 +510,11 @@ async fn collect_multipart_plugin_request(
             .unwrap_or("application/octet-stream")
             .to_string();
 
-        let is_file_field = file_name.is_some() || file_rules.contains_key(field_name.as_str());
+        // A native upload with a control field's name must carry a filename.
+        let is_native_control =
+            native.is_some() && matches!(field_name.as_str(), "operation" | "parameters");
+        let is_file_field = file_name.is_some()
+            || (!is_native_control && file_rules.contains_key(field_name.as_str()));
         if is_file_field {
             let Some(rule) = file_rules.get(field_name.as_str()) else {
                 multipart_error!(
@@ -534,8 +552,17 @@ async fn collect_multipart_plugin_request(
                 );
             }
 
+            if pending_files.is_empty()
+                && let Some(expected) = native
+            {
+                artifact_dir = expected
+                    .upload_root(artifact_dir)
+                    .await
+                    .map_err(|error| native_not_ready_response(plugin, error))?;
+            }
+
             let max_size_bytes = rule.max_size_mb * 1024 * 1024;
-            let incoming_dir = artifact_root.join(".incoming");
+            let incoming_dir = artifact_dir.join(".incoming");
             if let Err(e) = fs::create_dir_all(&incoming_dir).await {
                 multipart_error!(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -622,6 +649,7 @@ async fn collect_multipart_plugin_request(
                 sha256: Some(format!("{:x}", digest.finalize())),
             });
         } else {
+            let is_untyped = field.content_type().is_none();
             let text = match field.text().await {
                 Ok(value) => value,
                 Err(e) => {
@@ -636,7 +664,27 @@ async fn collect_multipart_plugin_request(
                     ));
                 }
             };
-            raw_fields.insert(field_name, parse_multipart_scalar(&text));
+            let value = if native.is_some() && field_name == "operation" {
+                let operation = if media_type.split(';').next() == Some("application/json") {
+                    match serde_json::from_str::<String>(&text) {
+                        Ok(operation) => operation,
+                        Err(_) => multipart_error!(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            json!({"error": "Native multipart operation must be a JSON string"})
+                        ),
+                    }
+                } else if is_untyped && !plugin.manifest.ingress.operations.allowed.contains(&text)
+                {
+                    // A declared literal name takes precedence over a legacy untyped JSON string.
+                    serde_json::from_str::<String>(&text).unwrap_or(text)
+                } else {
+                    text
+                };
+                Value::String(operation)
+            } else {
+                parse_multipart_scalar(&text)
+            };
+            raw_fields.insert(field_name, value);
         }
     }
 
@@ -668,6 +716,7 @@ async fn collect_multipart_plugin_request(
         raw_fields,
         parameters,
         pending_files,
+        artifact_dir,
     })
 }
 
@@ -748,6 +797,11 @@ async fn run_plugin_workflow(
     contract: CachedWorkflowContract,
     request: Request,
 ) -> (StatusCode, Json<Value>) {
+    // A compatible run can queue while a replacement worker starts.
+    let native = match native_readiness::deployment_for_contract(&state, &contract) {
+        Ok(deployment) => deployment,
+        Err(error) => return native_not_ready_response(&contract.plugin, error),
+    };
     let plugin = contract.plugin;
     let readiness = contract.readiness;
     if !readiness.ready {
@@ -792,12 +846,31 @@ async fn run_plugin_workflow(
         );
     }
 
+    let artifact_dir = state.config.artifact_dir.as_path();
     let parsed_request = match content_type.as_str() {
         "application/json" => {
+            if native.is_some() && native_readiness::requires_upload(&plugin.manifest) {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": "Native workflow requires file uploads through multipart/form-data"
+                    })),
+                );
+            }
             let payload = match parse_json_body(request, state.config.max_body_size).await {
                 Ok(payload) => payload,
                 Err(response) => return response,
             };
+            if native.is_some()
+                && payload
+                    .get("operation")
+                    .is_some_and(|value| !value.is_string())
+            {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error": "Native JSON operation must be a string"})),
+                );
+            }
             let (operation, parameters) =
                 match extract_plugin_operation_and_parameters(&plugin, &payload) {
                     Ok(extracted) => extracted,
@@ -810,12 +883,11 @@ async fn run_plugin_workflow(
                 raw_fields: payload,
                 parameters,
                 pending_files: Vec::new(),
+                artifact_dir,
             }
         }
         "multipart/form-data" => {
-            match collect_multipart_plugin_request(&plugin, &state.config.artifact_dir, request)
-                .await
-            {
+            match collect_multipart_plugin_request(&plugin, artifact_dir, native, request).await {
                 Ok(parsed) => parsed,
                 Err(response) => return response,
             }
@@ -830,6 +902,15 @@ async fn run_plugin_workflow(
             );
         }
     };
+    let artifact_dir = parsed_request.artifact_dir;
+
+    if native.is_some() && !parsed_request.parameters.is_object() {
+        cleanup_pending_uploads(&parsed_request.pending_files).await;
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "Native workflow parameters must be a JSON object"})),
+        );
+    }
 
     let request_schema = match request_schemas.get(parsed_request.content_type.as_str()) {
         Some(schema) => schema,
@@ -880,7 +961,7 @@ async fn run_plugin_workflow(
     let output_publication_configured = output_publication.is_some();
 
     let input_artifacts = match stage_pending_artifacts(
-        state.config.artifact_dir.clone(),
+        artifact_dir.to_path_buf(),
         &run_id,
         parsed_request.pending_files,
     )
@@ -895,7 +976,7 @@ async fn run_plugin_workflow(
         Ok(service) => service,
         Err(e) => {
             if has_staged_artifacts {
-                rollback_staged_run_artifacts(&state.config.artifact_dir, &run_id).await;
+                rollback_staged_run_artifacts(artifact_dir, &run_id).await;
             }
             return e;
         }
@@ -917,7 +998,7 @@ async fn run_plugin_workflow(
         Ok(envelope) => envelope,
         Err(e) => {
             if has_staged_artifacts {
-                rollback_staged_run_artifacts(&state.config.artifact_dir, &run_id).await;
+                rollback_staged_run_artifacts(artifact_dir, &run_id).await;
             }
             error!(
                 error=%e,
@@ -937,7 +1018,7 @@ async fn run_plugin_workflow(
         Ok(value) => value,
         Err(e) => {
             if has_staged_artifacts {
-                rollback_staged_run_artifacts(&state.config.artifact_dir, &run_id).await;
+                rollback_staged_run_artifacts(artifact_dir, &run_id).await;
             }
             error!(error=%e, run_id=%run_id, "Failed to serialize plugin run envelope");
             return (
@@ -951,7 +1032,7 @@ async fn run_plugin_workflow(
     };
     let Some(first_stage) = envelope.stage_context.pipeline.first() else {
         if has_staged_artifacts {
-            rollback_staged_run_artifacts(&state.config.artifact_dir, &run_id).await;
+            rollback_staged_run_artifacts(artifact_dir, &run_id).await;
         }
         error!(
             run_id=%run_id,
@@ -985,7 +1066,7 @@ async fn run_plugin_workflow(
         .await
     {
         if has_staged_artifacts {
-            rollback_staged_run_artifacts(&state.config.artifact_dir, &run_id).await;
+            rollback_staged_run_artifacts(artifact_dir, &run_id).await;
         }
         error!(
             error=%e,
@@ -1060,7 +1141,7 @@ async fn run_plugin_workflow(
                 );
             }
             if has_staged_artifacts {
-                rollback_staged_run_artifacts(&state.config.artifact_dir, &run_id).await;
+                rollback_staged_run_artifacts(artifact_dir, &run_id).await;
             }
             error!(error=%e, run_id=%run_id, "Failed to enqueue plugin workflow");
             (
@@ -1072,6 +1153,20 @@ async fn run_plugin_workflow(
             )
         }
     }
+}
+
+fn native_not_ready_response(
+    plugin: &RegisteredPlugin,
+    error: anyhow::Error,
+) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "Workflow is not ready",
+            "workflow": plugin.manifest.metadata.id,
+            "native": native_readiness::unavailable(error.to_string())
+        })),
+    )
 }
 
 fn plugin_not_ready_response(

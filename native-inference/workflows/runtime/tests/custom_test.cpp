@@ -46,6 +46,18 @@ int main() {
       throw std::runtime_error("source-linked custom workflow did not infer and postprocess");
     if (result.at("artifacts").at(0).at("path") != "custom.f32")
       throw std::runtime_error("custom output registration failed");
+    check(result.at("metadata").at("operation") == "run",
+          "standalone request did not receive the legacy default operation");
+    request["operation"] = "refine";
+    check(Json::parse(host.run(request.dump())).at("metadata").at("operation") == "refine",
+          "custom workflow did not receive the explicit operation");
+    for (const auto& invalid : {Json(""),Json(42),Json(nullptr)}) {
+      request["operation"] = invalid;
+      rejects([&] { host.run(request.dump()); }, "invalid operation");
+    }
+    request.erase("operation");
+    check(Json::parse(host.run(request.dump())).at("metadata").at("operation") == "run",
+          "explicit operation leaked into a later request");
     for (const auto& mode : {"escape","windows-root","windows-drive","alias","artifact-space","artifact-long","media-newline"}) {
       request["parameters"]["mode"] = mode;
       bool rejected = false;

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use tokio::fs;
 use uuid::Uuid;
 
-const RESERVED_ARTIFACT_DIRECTORY_NAMES: &[&str] = &[".cache"];
+const RESERVED_ARTIFACT_DIRECTORY_NAMES: &[&str] = &[".cache", ".native-deployment"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedArtifact {
@@ -456,6 +456,13 @@ mod tests {
             .await
             .unwrap();
 
+        let deployment_dir = root.join(".native-deployment");
+        fs::create_dir_all(&deployment_dir).await.unwrap();
+        let deployment_claim = deployment_dir.join("owner.json");
+        fs::write(&deployment_claim, b"managed deployment claim")
+            .await
+            .unwrap();
+
         tokio::time::sleep(max_age + std::time::Duration::from_millis(250)).await;
 
         let fresh_dir = root.join("run-fresh");
@@ -473,5 +480,9 @@ mod tests {
         assert!(!old_dir.exists());
         assert!(fresh_dir.exists());
         assert!(reserved_cache_dir.exists());
+        assert_eq!(
+            fs::read(&deployment_claim).await.unwrap(),
+            b"managed deployment claim"
+        );
     }
 }

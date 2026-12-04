@@ -1,6 +1,6 @@
 use crate::{
     deployment::RuntimeDeploymentConfig,
-    host::{Completion, HostClient, HostUnavailable},
+    host::{Completion, HostClient, HostUnavailable, RequestRejected},
     inputs::materialize,
     request::{ExecutionRequest, NativeRequest, provider_case_seed},
 };
@@ -99,15 +99,25 @@ pub async fn execute_workflow(
     tokio::fs::create_dir(&output_dir).await?;
     let mut admitted =
         crate::request_inputs::admit_inputs(config, payload, run_id, &output_dir).await?;
-    let request = json!({"request_id":run_id,"parameters":parameters,"output_dir":output_dir,"inputs":admitted.paths,"input_metadata":admitted.metadata});
+    let mut request = json!({"request_id":run_id,"parameters":parameters,"output_dir":output_dir,"inputs":admitted.paths,"input_metadata":admitted.metadata});
+    if let Some(operation) = payload.get("operation") {
+        request["operation"] = operation.clone();
+    }
     let mut active = host
         .submit_with_inputs(request.to_string(), admitted.take_owned())
         .await?;
     let done = active.wait().await?;
-    let raw = done
-        .result
-        .as_ref()
-        .map_err(|e| anyhow!("native workflow failed: {e:#}"))?;
+    let raw = match &done.result {
+        Ok(raw) => raw,
+        Err(error) => {
+            let failure = anyhow!("native workflow failed: {error:#}");
+            if error.is::<RequestRejected>() {
+                // Rejections can reuse the host once failed completion is durable.
+                *completion = Some(done);
+            }
+            return Err(failure);
+        }
+    };
     ensure!(
         raw.len() <= 2 * 1024 * 1024,
         "native result JSON exceeds its limit"
@@ -430,14 +440,14 @@ impl NativeRole {
         let result = tokio::select! {
             biased;
             _ = ownership => return Err(anyhow!("native request lost its lease ownership")),
+            _ = shutdown_requested(self.shutdown.clone()) => {
+                self.host.retire(); Err(anyhow::Error::new(HostUnavailable).context("native worker is shutting down"))
+            }
             result = tokio::time::timeout(Duration::from_secs(self.config.request_timeout_seconds()),
                 self.run_native(msg,&payload,&attempt,&mut completion)) => match result {
                     Ok(value) => value,
                     Err(_) => { self.host.retire(); Err(anyhow!("native request deadline exceeded")) }
                 },
-            _ = shutdown_requested(self.shutdown.clone()) => {
-                self.host.retire(); Err(anyhow::Error::new(HostUnavailable).context("native worker is shutting down"))
-            }
         };
         let status = if result.is_ok() {
             "completed"

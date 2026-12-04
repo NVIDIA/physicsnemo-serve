@@ -9,6 +9,7 @@
 namespace physicsnemo::serve {
 struct RunnerConfig;
 struct RunnerRequest;
+struct WorkflowReply;
 struct Cancellation;
 class CxxRunner {
  public:
@@ -16,7 +17,7 @@ class CxxRunner {
   explicit CxxRunner(const std::string& config_json);
   rust::String run(const RunnerRequest& request, const Cancellation& cancellation);
   rust::String self_test(const Cancellation& cancellation);
-  rust::String run_workflow(rust::Str request, const Cancellation& cancellation);
+  WorkflowReply run_workflow(rust::Str request, const Cancellation& cancellation);
  private:
 #ifndef PNMS_GENERIC_ONLY
   std::unique_ptr<transolver_workflow::Runner> runner_;

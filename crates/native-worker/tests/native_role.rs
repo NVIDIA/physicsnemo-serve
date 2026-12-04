@@ -27,6 +27,7 @@ struct Sink {
     fail_begin: bool,
     retire_on_begin: Option<HostClient>,
     shutdown_on_begin: Option<watch::Sender<bool>>,
+    probe_completion_gate: Option<HostClient>,
 }
 impl MessageSink for Sink {
     fn enqueue<'a>(
@@ -88,6 +89,17 @@ impl MessageSink for Sink {
         attempt: &'a str,
     ) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
+            if let Some(host) = &self.probe_completion_gate {
+                assert!(
+                    !host.is_retired(),
+                    "completion retired the host before commit: {}",
+                    outputs[1].payload()
+                );
+                assert!(
+                    !host.drain(std::time::Duration::ZERO).await,
+                    "completion released the host before commit"
+                );
+            }
             self.commits
                 .lock()
                 .unwrap()
@@ -203,7 +215,7 @@ impl NativeHost for GenericFake {
             root.join("answer.f32"),
             [2f32.to_le_bytes(), 4f32.to_le_bytes()].concat(),
         )?;
-        Ok(json!({"payload":{"y":[2.0,4.0]},"metadata":{"adapter":"tensor.v1","session_load_count":1},
+        Ok(json!({"payload":{"y":[2.0,4.0]},"metadata":{"adapter":"tensor.v1","session_load_count":1,"operation":request["operation"]},
             "artifacts":[{"name":"vector","path":if self.escaping {"../outside"} else {"answer.f32"},"media_type":"application/octet-stream","primary":true}]}).to_string())
     }
 }
@@ -359,10 +371,19 @@ fn uploaded_message(source: &std::path::Path, id: &str, values: [f32; 2]) -> Mes
 async fn uploaded_inputs_are_owned_per_attempt_and_two_requests_use_the_same_host() {
     let (_root, role, _shutdown, source, calls) = uploaded_fixture().await;
     let sink = Sink::default();
+    let cache = role
+        .config
+        .artifact_root()
+        .join(".cache/native-inputs")
+        .join(format!("{:x}", Sha256::digest(b"generic-run")));
     for (id, values) in [("1-0", [1.0, 2.0]), ("2-0", [3.0, 5.0])] {
         role.handle(&uploaded_message(&source, id, values), "gpu0", &sink)
             .await
             .unwrap();
+        assert!(
+            !cache.exists(),
+            "completed request left its input run directory"
+        );
     }
     let outputs = sink.outputs.lock().unwrap();
     let first: Value = serde_json::from_str(outputs[1].payload()).unwrap();
@@ -387,6 +408,8 @@ async fn uploaded_artifact_policy_rejects_invalid_bytes_ownership_and_contracts_
         "version",
         "shape",
         "dtype",
+        "raw_missing_alias",
+        "raw_short",
         "nonfinite",
     ];
     #[cfg(unix)]
@@ -430,6 +453,14 @@ async fn uploaded_artifact_policy_rejects_invalid_bytes_ownership_and_contracts_
             "version" => payload["manifest_version"] = json!("wrong-version"),
             "shape" => payload["parameters"]["x"]["shape"] = json!([1, 2]),
             "dtype" => payload["parameters"]["x"]["dtype"] = json!("float16"),
+            "raw_missing_alias" => payload["parameters"]["x"]["artifact"] = json!("unadmitted"),
+            "raw_short" => {
+                let data = 1.0_f32.to_le_bytes();
+                std::fs::write(&source, data).unwrap();
+                payload["request"]["input_artifacts"][0]["size_bytes"] = json!(data.len());
+                payload["request"]["input_artifacts"][0]["sha256"] =
+                    json!(format!("{:x}", Sha256::digest(data)));
+            }
             "nonfinite" => {
                 let data: Vec<u8> = [f32::NAN, 2.0]
                     .into_iter()
@@ -461,6 +492,20 @@ async fn uploaded_artifact_policy_rejects_invalid_bytes_ownership_and_contracts_
         let result: Value =
             serde_json::from_str(sink.outputs.lock().unwrap()[1].payload()).unwrap();
         assert_eq!(result["status"], "failed", "{violation}: {result}");
+        let expected_error = match violation {
+            "raw_missing_alias" => "raw tensor artifact is not admitted",
+            "raw_short" => "raw tensor file differs from compiled byte count",
+            "nonfinite" => "raw tensor contains non-finite float32",
+            _ => continue,
+        };
+        assert!(
+            result["execution"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(expected_error),
+            "{violation}: {result}"
+        );
+        assert!(!role.host.is_retired());
     }
 }
 
@@ -686,8 +731,8 @@ async fn rejected_native_submission_removes_inputs_that_never_entered_cpp() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(sink.outputs.lock().unwrap().is_empty());
     assert!(
-        std::fs::read_dir(cache).unwrap().next().is_none(),
-        "rejected submission leaked its owned input copy"
+        !cache.exists(),
+        "rejected submission leaked its input run directory"
     );
 }
 
@@ -712,6 +757,49 @@ async fn native_thread_exit_defers_the_delivery_without_publishing_failure() {
         .unwrap_err();
     assert!(error.to_string().contains("deferred"));
     assert!(role.host.is_retired());
+    assert!(sink.commits.lock().unwrap().is_empty());
+    assert!(sink.outputs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_defers_delivery_when_native_cancellation_reply_is_ready() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct CancelOnShutdown(Option<oneshot::Sender<()>>);
+    impl NativeHost for CancelOnShutdown {
+        fn run(&mut self, _: &str, cancellation: &Cancellation) -> Result<String> {
+            self.0.take().unwrap().send(()).unwrap();
+            while !cancellation.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            bail!("native workflow cancelled")
+        }
+    }
+
+    let (_root, mut role, shutdown, _) = fixture().await;
+    let (started, entered) = oneshot::channel();
+    role.host = HostClient::spawn(move || Ok(CancelOnShutdown(Some(started))))
+        .await
+        .unwrap();
+    let sink = Sink::default();
+    let msg = message("1-0", json!({"case_id":"run_1"}));
+    let mut handling = role.handle(&msg, "gpu0", &sink);
+    tokio::select! {
+        result = &mut handling => panic!("request finished before shutdown: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    shutdown.send_replace(true);
+    // The host sends its cancellation reply before exiting. Both select
+    // branches are ready when the role is next polled.
+    assert!(role.host.shutdown(Duration::from_secs(2)).await);
+
+    let error = handling.await.unwrap_err();
+    assert!(
+        error.to_string().contains("native execution deferred"),
+        "{error:#}"
+    );
+    assert_eq!(sink.begins.lock().unwrap().len(), 1);
     assert!(sink.commits.lock().unwrap().is_empty());
     assert!(sink.outputs.lock().unwrap().is_empty());
 }
@@ -1166,6 +1254,122 @@ async fn generic_tensor_outputs_are_not_forced_into_cfd_field_shapes() {
     assert_eq!(release["status"], "completed");
 }
 
+#[cfg(all(feature = "cpp", native_workflow_only))]
+#[tokio::test]
+async fn cpp_tensor_request_rejection_keeps_the_resident_host_after_commit() {
+    use native_worker::{bridge::CppHost, deployment::RuntimeDeploymentConfig};
+    use std::time::Duration;
+
+    let (root, mut role, _shutdown, _) = generic_fixture(false).await;
+    let package = root.path().join("mock-model");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(package.join("identity.mock"), "identity").unwrap();
+    std::fs::write(
+        package.join("model.json"),
+        json!({
+            "format_version": 1,
+            "model": {"name": "identity", "version": "1"},
+            "inputs": [{"name": "input", "dtype": "float32", "shape": [2]}],
+            "outputs": [{"name": "output", "dtype": "float32", "shape": [2]}],
+            "artifacts": [{"backend": "mock", "target": "cpu", "precision": "fp32",
+                           "path": "identity.mock"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let RuntimeDeploymentConfig::Workflow(config) = &mut role.config else {
+        panic!("expected a generic workflow fixture");
+    };
+    config.artifact_root = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join("artifacts");
+    config.workflow["models"]["primary"] = json!({
+        "package_path": package, "backend": "mock", "device": "cpu", "device_index": 0,
+        "self_test": {
+            "inputs": {"input": [1.0, 2.0]}, "expected_outputs": {"output": [1.0, 2.0]},
+            "rtol": 0.0, "atol": 0.0
+        }
+    });
+    config.workflow["tensor_adapter"] = json!({
+        "model_alias": "primary",
+        "inputs": {"input": {"request_field": "x", "codec": "json-array-fp32"}},
+        "outputs": {"output": {"response_field": "y", "codec": "json-array-fp32"}}
+    });
+    let config = role.config.clone();
+    (role.host, _) = HostClient::spawn_with_self_test(
+        move || CppHost::from_deployment(&config),
+        Duration::from_secs(2),
+        role.shutdown.clone(),
+    )
+    .await
+    .unwrap();
+    let sink = Sink {
+        failures_left: AtomicUsize::new(1),
+        probe_completion_gate: Some(role.host.clone()),
+        ..Default::default()
+    };
+    role.handle(
+        &generic_message("1-0", json!({"x":[1e100,2.0]})),
+        "gpu0",
+        &sink,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !role.host.is_retired(),
+        "request rejected by C++ retired its host"
+    );
+
+    role.handle(
+        &generic_message("2-0", json!({"x":[1.0,2.0]})),
+        "gpu0",
+        &sink,
+    )
+    .await
+    .unwrap();
+    {
+        let outputs = sink.outputs.lock().unwrap();
+        assert_eq!(outputs.len(), 4);
+        let release: Value = serde_json::from_str(outputs[0].payload()).unwrap();
+        assert_eq!(release["status"], "failed");
+        let rejected: Value = serde_json::from_str(outputs[1].payload()).unwrap();
+        assert_eq!(rejected["status"], "failed");
+        assert!(
+            rejected["execution"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("finite float32")
+        );
+        let completed: Value = serde_json::from_str(outputs[3].payload()).unwrap();
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["payload"]["y"], json!([1.0, 2.0]));
+        assert_eq!(
+            completed["execution"]["native"]["metadata"]["session_load_count"],
+            1
+        );
+    }
+    let uncertain = Sink {
+        fail_commit: true,
+        probe_completion_gate: Some(role.host.clone()),
+        ..Default::default()
+    };
+    let error = role
+        .handle(
+            &generic_message("3-0", json!({"x":[1e100,2.0]})),
+            "gpu0",
+            &uncertain,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("native completion remains uncertain")
+    );
+    assert!(uncertain.outputs.lock().unwrap().is_empty());
+    assert!(role.host.is_retired());
+}
+
 #[tokio::test]
 async fn native_gpu_validates_physical_uuid_and_releases_scheduler_resource_id() {
     let (_root, mut role, _shutdown, calls) = generic_fixture(false).await;
@@ -1220,6 +1424,38 @@ async fn native_gpu_validates_physical_uuid_and_releases_scheduler_resource_id()
     assert_eq!(release["resource_id"], 1);
     assert_eq!(release["memory_mb"], 12345);
     assert_eq!(release["status"], "completed");
+}
+
+#[tokio::test]
+async fn generic_workflow_receives_the_canonical_operation() {
+    let (_root, role, _shutdown, calls) = generic_fixture(false).await;
+    let sink = Sink::default();
+    let msg = generic_message("1-0", json!({"x":[1.0,2.0]}));
+    for (id, operation) in [("1-0", "run"), ("2-0", "refine")] {
+        let mut payload: Value = msg.parse_payload().unwrap();
+        payload["operation"] = json!(operation);
+        payload["request"]["raw_fields"]["operation"] = json!("ignored");
+        let dispatch = Message::new(
+            id,
+            msg.stream(),
+            msg.group(),
+            msg.run_id(),
+            payload.to_string(),
+            msg.stage(),
+        );
+        role.handle(&dispatch, "gpu0", &sink).await.unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let outputs = sink.outputs.lock().unwrap();
+    assert_eq!(outputs.len(), 4);
+    for (output, operation) in outputs.iter().skip(1).step_by(2).zip(["run", "refine"]) {
+        let result: Value = serde_json::from_str(output.payload()).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(
+            result["execution"]["native"]["metadata"]["operation"],
+            operation
+        );
+    }
 }
 
 #[tokio::test]

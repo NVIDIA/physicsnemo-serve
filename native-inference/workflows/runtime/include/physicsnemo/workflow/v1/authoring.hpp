@@ -51,6 +51,8 @@ class InitializationContext {
 class Context {
  public:
   const std::string& configuration_json() const;
+  // The selected ingress operation. Standalone requests default to "run".
+  const std::string& operation() const;
   // Blocking inference returns owned CPU output storage, valid as long as the
   // returned Result is retained. Aliases are fixed by deployment configuration.
   inference::v1::Result infer(const std::string& alias,

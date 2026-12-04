@@ -15,8 +15,10 @@ rust::String CxxRunner::self_test(const Cancellation& cancellation) {
   throw std::runtime_error("native workflow host is not initialized");
 #endif
 }
-rust::String CxxRunner::run_workflow(rust::Str request, const Cancellation& cancellation) {
-  return rust::String(workflow_->run(std::string(request), [&cancellation] { return cancellation.is_cancelled(); }));
+WorkflowReply CxxRunner::run_workflow(rust::Str request, const Cancellation& cancellation) {
+  const auto reply = workflow_->run_attempt(
+      std::string(request), [&cancellation] { return cancellation.is_cancelled(); });
+  return {rust::String(reply.text), reply.request_rejected};
 }
 CxxRunner::CxxRunner(const RunnerConfig& config) {
 #ifndef PNMS_GENERIC_ONLY

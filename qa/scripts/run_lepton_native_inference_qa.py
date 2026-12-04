@@ -32,6 +32,8 @@ from qa.native_inference.contract import (  # noqa: E402
 
 SUCCESS_STATES = {"Completed", "Succeeded", "Success"}
 FAILURE_STATES = {"Failed", "Cancelled", "Stopped", "Error", "Deleted", "Archived"}
+PLACEMENT_PENDING_STATES = {"Queueing", "Awaiting", "Starting"}
+NODE_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.:-]*"
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -92,7 +94,9 @@ def lep(command: list[str], *, env: dict, timeout: float) -> tuple[int, str]:
     return code, output
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(
+    *, profile_flag="--profile", profile_choices=("smoke", "full", "provider")
+) -> argparse.ArgumentParser:
     config = load_deploy_config()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -100,7 +104,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--expected-source-sha", required=True)
     parser.add_argument(
-        "--profile", choices=("smoke", "full", "provider"), default="smoke"
+        profile_flag,
+        dest="profile",
+        choices=profile_choices,
+        default=profile_choices[0],
     )
     parser.add_argument(
         "--assets",
@@ -251,7 +258,32 @@ def build_job_command(args, job_name: str) -> list[str]:
     ]
 
 
-def run(args) -> int:
+def _rejects_pinned_node(output, node_id):
+    if not isinstance(node_id, str) or not re.fullmatch(NODE_ID_PATTERN, node_id):
+        return False
+    # Lepton CLI 0.27.2 exits with these lines before submitting a create request.
+    return output.rstrip("\r\n").splitlines()[-3:] == [
+        f"Invalid node ids: {node_id}",
+        "Please try to use 'lep node list -d' to check your node groups and nodes",
+        "Creation process halted. Please enter a valid node ID and try again.",
+    ]
+
+
+def run(
+    args,
+    *,
+    command_builder=None,
+    summary_extractor=None,
+    summary_validator=None,
+    historical_first=False,
+    pinned_node_id=None,
+    record_placement=False,
+) -> int:
+    # Full CFD qualification reuses this lifecycle with its own driver and
+    # scientific gate inventory. Component QA keeps its existing defaults.
+    command_builder = command_builder or build_job_command
+    summary_extractor = summary_extractor or extract_summary
+    summary_validator = summary_validator or validate_summary
     validate_args(args)
     started = datetime.now(timezone.utc)
     artifacts = args.artifact_dir.resolve() / args.run_id
@@ -266,7 +298,7 @@ def run(args) -> int:
         },
     )
     job_name = f"pn-native-{args.run_id[:16]}-{secrets.token_hex(3)}"
-    command = build_job_command(args, job_name)
+    command = command_builder(args, job_name)
     summary = {
         "run_id": args.run_id,
         "source_sha": args.expected_source_sha,
@@ -312,12 +344,14 @@ def run(args) -> int:
         return code, output
 
     def collect_logs(job_id):
-        _, output = call(["job", "log", "-i", job_id], "job.log")
-        try:
-            extract_summary(output)
-            return output
-        except ValueError:
-            pass
+        output = ""
+        if not historical_first:
+            _, output = call(["job", "log", "-i", job_id], "job.log")
+            try:
+                summary_extractor(output)
+                return output
+            except ValueError:
+                pass
         # Completed pods can have no live log stream. Historical ingestion can
         # also lag job completion, so retry within a fixed, small budget.
         start = (started - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S.%f")
@@ -341,12 +375,20 @@ def run(args) -> int:
             decoded = decode_historical_logs(historical)
             (artifacts / "job-history.log").write_text(decoded)
             try:
-                extract_summary(decoded)
+                summary_extractor(decoded)
                 return decoded
             except ValueError:
                 if attempt < 3:
                     time.sleep(5)
-        return decoded or output
+        if historical_first:
+            # `job log` may wait forever on a completed pod. CFD first uses
+            # retained logs and bounds the last-resort live stream to 10s.
+            _, output = call(
+                ["job", "log", "-i", job_id],
+                "job.log",
+                min(args.command_timeout, 10),
+            )
+        return (output or decoded) if historical_first else (decoded or output)
 
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -368,6 +410,9 @@ def run(args) -> int:
         match = re.search(r"(?m)^\s*ID:\s*(\S+)", output)
         if match:
             summary["job_id"] = match.group(1)
+        elif code == 1 and _rejects_pinned_node(output, pinned_node_id):
+            summary["rejected_node_id"] = pinned_node_id
+            submitted = False
         write_json(artifacts / "summary.json", summary)
         if code or not summary["job_id"]:
             raise RuntimeError(
@@ -376,9 +421,22 @@ def run(args) -> int:
         job_id = summary["job_id"]
         deadline = time.monotonic() + args.job_timeout
         previous_state = None
+        observed_start = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if (
+                    pinned_node_id is not None
+                    and not observed_start
+                    and previous_state in PLACEMENT_PENDING_STATES
+                ):
+                    code, output = call(
+                        ["job", "nodes", "-i", job_id],
+                        "job-timeout-nodes.log",
+                        min(30, args.command_timeout),
+                    )
+                    if code == 0 and output.rstrip().splitlines()[-1:] == ["[]"]:
+                        summary["placement_timeout_state"] = previous_state
                 raise TimeoutError("Lepton native QA job timed out")
             code, output = call(
                 ["job", "get", "-i", job_id],
@@ -387,6 +445,12 @@ def run(args) -> int:
             )
             match = re.search(r'"state"\s*:\s*"([^\"]+)"', output)
             state = match.group(1) if code == 0 and match else "Unknown"
+            observed_start |= state in {
+                "Started",
+                "Running",
+                "Restarting",
+                "PendingRetry",
+            }
             if state != previous_state:
                 print(f"Native QA job {job_id}: {state}", flush=True)
                 previous_state = state
@@ -398,17 +462,32 @@ def run(args) -> int:
 
         output = collect_logs(job_id)
         logs_captured = True
-        report = extract_summary(output)
+        report = summary_extractor(output)
         write_json(artifacts / "job-summary.json", report)
         if state not in SUCCESS_STATES:
             raise RuntimeError(f"Lepton native QA job ended in {state}")
-        validate_summary(
+        summary_validator(
             report,
             run_id=args.run_id,
             source_sha=args.expected_source_sha,
             image_digest=args.image,
             profile=args.profile,
         )
+        if record_placement:
+            code, output = call(
+                ["job", "nodes", "-i", job_id],
+                "job-nodes.log",
+                min(30, args.command_timeout),
+            )
+            match = re.search(
+                rf'(?m)^[ \t]*\[\s*"({NODE_ID_PATTERN})"\s*\][ \t\r]*$', output
+            )
+            if code == 0 and match:
+                summary["node_id"] = match[1]
+            else:
+                print(
+                    f"Could not record job placement. See {artifacts / 'job-nodes.log'}."
+                )
         summary["status"] = "passed"
         exit_code = 0
     except (Exception, KeyboardInterrupt, SystemExit) as exc:

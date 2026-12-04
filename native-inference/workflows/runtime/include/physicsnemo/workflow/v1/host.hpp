@@ -10,6 +10,12 @@ namespace detail {
 struct CliOutputPaths;
 }
 
+struct WorkflowReply {
+  // Result JSON or an explanation of invalid request data.
+  std::string text;
+  bool request_rejected;
+};
+
 // Construct, use and destroy on one dedicated native thread. This facade keeps
 // SDK tensors, backend objects and device pointers entirely inside C++.
 class WorkflowHost {
@@ -22,6 +28,9 @@ class WorkflowHost {
   std::string self_test(std::function<bool()> cancelled = {});
   std::string run(const std::string& request_json,
                   std::function<bool()> cancelled = {});
+  // Backend and other execution errors still propagate as exceptions.
+  WorkflowReply run_attempt(const std::string& request_json,
+                            std::function<bool()> cancelled = {});
 
  private:
   friend struct detail::CliOutputPaths;

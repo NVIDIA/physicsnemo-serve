@@ -42,6 +42,15 @@ impl std::fmt::Display for HostUnavailable {
 }
 impl std::error::Error for HostUnavailable {}
 
+#[derive(Debug)]
+pub(crate) struct RequestRejected(pub(crate) String);
+impl std::fmt::Display for RequestRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for RequestRejected {}
+
 struct Command {
     request: String,
     cancel: Cancellation,

@@ -6,6 +6,10 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
 
 
 def repo_root() -> Path:
@@ -347,6 +351,63 @@ def test_load_launch_specs_detects_gpu_for_explicitly_selected_disabled_runtime(
     assert len(specs) == 1
     assert specs[0]["executor_class"] == "physicsnemo-cfd-gpu"
     assert specs[0]["env"]["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+@pytest.mark.parametrize(
+    "allocation,bindings",
+    [
+        (None, ["0"]),
+        ("5", ["5"]),
+        ("GPU-allocated", ["GPU-allocated"]),
+        ("7,3", ["7", "3"]),
+    ],
+)
+def test_gpu_launch_preserves_visible_device_bindings(
+    tmp_path, monkeypatch, allocation, bindings
+):
+    module = load_runtime_env_launcher_module()
+    config = tmp_path / "runtime.json"
+    config.write_text(
+        json.dumps(
+            {
+                "python_runtime_envs": {
+                    "python.gpu": {
+                        "python_executable": sys.executable,
+                        "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"},
+                        "launch": {"enabled": True, "device_kind": "gpu"},
+                    }
+                }
+            }
+        )
+    )
+    if allocation is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", allocation)
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "FASTEST_FIRST")
+    monkeypatch.setenv("PHYSICSNEMO_SERVE_RUNTIME_ENVS_CONFIG", str(config))
+    monkeypatch.setenv("PHYSICSNEMO_SERVE_EXECUTOR_CLASSES", "python.gpu")
+    monkeypatch.setenv("WORKERS_PER_GPU", "1")
+    cuda = SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: len(bindings),
+        get_device_properties=lambda index: SimpleNamespace(
+            name="GPU fixture", uuid=f"detected-{index}", total_memory=1024**3
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+
+    specs = module._load_launch_specs()
+
+    assert [spec["env"]["CUDA_VISIBLE_DEVICES"] for spec in specs] == bindings
+    for index, spec in enumerate(specs):
+        env = spec["env"]
+        assert env["GPU_DEVICE_INDEX"] == str(index)
+        assert env["GPU_STREAM_NAME"].endswith(f":{index}")
+        expected_order = (
+            "FASTEST_FIRST" if bindings[index].isdecimal() else "PCI_BUS_ID"
+        )
+        assert env["CUDA_DEVICE_ORDER"] == expected_order
 
 
 def test_build_worker_launch_specs_rejects_workers_per_device_for_cpu() -> None:

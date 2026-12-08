@@ -110,10 +110,14 @@ then start the worker and gate the existing scheduler on its registration:
 export SOURCE_SHA='FULL_GIT_REVISION'
 export RELEASE_IMAGE_DIGEST='registry/repository@sha256:SHA256_DIGEST'
 export REDIS_URL=redis://127.0.0.1:6379
+export WORKER_RUNTIME_CONFIG=native-inference/deploy/worker_runtime_config.json
 ./target/release/native-worker /absolute/path/to/deployment.json &
 ./target/release/native-worker wait-registration /absolute/path/to/deployment.json &&
-./target/release/worker-runtime --role scheduler --config-path native-inference/deploy/worker_runtime_config.json
+./target/release/worker-runtime --role scheduler --config-path "$WORKER_RUNTIME_CONFIG"
 ```
+
+The native worker uses this shared config to locate the schedule stream for
+Redis history cleanup.
 
 The native container entrypoint applies this gate automatically. It waits for the
 exact configuration, source, runtime identity and live owner before starting the

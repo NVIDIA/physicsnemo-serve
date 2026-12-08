@@ -8,12 +8,17 @@ import dataclasses
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -1568,7 +1573,35 @@ def test_plugin_hook_runner_dispatches_new_contract_postprocess_hook(tmp_path: P
     assert "output_path" not in data
 
 
-def test_plugin_hook_runner_postprocess_includes_registered_outputs(tmp_path: Path):
+def test_postprocess_uses_output_path_for_sole_legacy_artifact(tmp_path):
+    from plugin_runtime import build_prior_result
+
+    path = str(tmp_path / "preview.html")
+    result = build_prior_result(
+        {
+            "result": {
+                "output_path": path,
+                "artifacts": [{"name": "preview", "media_type": "text/html"}],
+            }
+        }
+    )
+
+    (output,) = result.execution.outputs
+    assert result.execution.primary_output == output
+    assert (output.name, output.media_type, output.path) == (
+        "preview",
+        "text/html",
+        path,
+    )
+    assert output.primary is True
+
+
+@pytest.mark.parametrize(
+    "selection", ["registry", "output_path", "artifact_flag", "path_only"]
+)
+def test_plugin_hook_runner_postprocess_includes_registered_outputs(
+    tmp_path: Path, monkeypatch, selection
+):
     plugin_root = create_new_contract_json_plugin(
         tmp_path, plugin_id="demo-postprocess-outputs"
     )
@@ -1586,9 +1619,43 @@ class DemoWorkflow(PluginWorkflow):
         return PrepareResult(inputs={"value": value})
 
     def run(self, inputs, ctx):
-        return {"value": int(inputs["value"])}
+        preview = ctx.outputs.create(
+            "preview", filename="preview.json", media_type="application/json"
+        )
+        ctx.outputs.create(
+            "forecast", filename="forecast.json", media_type="application/json", primary=True
+        )
+        result = {
+            "value": int(inputs["value"]),
+            "artifacts": [{
+                "name": "preview", "path": str(preview),
+                "media_type": "application/vnd.preview+json", "size_bytes": 2,
+            }],
+        }
+        if SELECTION == "output_path":
+            result["output_path"] = f"{preview.parent}/./{preview.name}"
+        if SELECTION == "artifact_flag":
+            result["artifacts"][0]["primary"] = True
+        if SELECTION == "path_only":
+            result.pop("artifacts")
+            explicit = ctx.run_dir / "explicit.json"
+            explicit.write_text("{}", encoding="utf-8")
+            result["output_path"] = str(explicit)
+        return result
 
     def postprocess(self, result, ctx) -> PostprocessOutcome[dict]:
+        primary = result.execution.primary_output
+        outputs = result.execution.outputs
+        selected = "forecast" if SELECTION == "registry" else "preview"
+        names = ["preview", "forecast"]
+        if SELECTION == "path_only":
+            selected = "primary"
+            names.append(selected)
+            assert primary.path == str(ctx.run_dir / "explicit.json"), primary
+            assert primary.media_type == "application/octet-stream"
+        assert primary.name == selected, primary
+        assert [output.name for output in outputs] == names
+        assert [output.name for output in outputs if output.primary] == [selected]
         output_path = ctx.run_dir / "postprocessed.json"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text('{"ok": true}', encoding="utf-8")
@@ -1605,44 +1672,72 @@ class DemoWorkflow(PluginWorkflow):
 
 
 WORKFLOW = DemoWorkflow()
-""".strip(),
+""".strip().replace("SELECTION", repr(selection)),
     )
 
     script = repo_root() / "scripts" / "plugin_hook_runner.py"
-    env = os.environ.copy()
-    env["PLUGIN_DIR"] = str(plugin_root.parent)
-    env["DEFAULT_OUTPUT_DIR"] = str(tmp_path / "outputs")
+    monkeypatch.setenv("PLUGIN_DIR", str(plugin_root.parent))
+    monkeypatch.setenv("DEFAULT_OUTPUT_DIR", str(tmp_path / "outputs"))
 
+    run_id = "run-postprocess-outputs"
+    stages = yaml.safe_load((plugin_root / "plugin.yaml").read_text())["pipeline"][
+        "stages"
+    ]
     payload = {
         "workflow_id": plugin_root.name,
-        "run_id": "run-postprocess-outputs",
+        "run_id": run_id,
         "operation": "run",
+        "parameters": {"value": 4},
         "request": {
             "content_type": "application/json",
             "raw_fields": {"value": 4},
             "input_artifacts": [],
         },
-        "result": {
-            "status": "succeeded",
-            "value": 4,
+        "stage_context": {
+            "current_stage_id": "execute",
+            "current_phase": "execute",
+            "pipeline": stages,
         },
     }
+    worker = load_inference_worker_module()
+    result = worker.WorkflowExecutor(DummyRedis()).execute(
+        plugin_root.name, run_id, payload["parameters"], payload=payload
+    )
+    queue, handoff, phase = worker._build_primary_completion(
+        "execute.python.test", payload, result
+    )
+    assert (queue, phase) == ("postprocess", "postprocess")
+    preview, forecast = handoff["result"]["artifacts"]
+    assert preview["name"] == "preview"
+    assert forecast["name"] == "forecast"
+    assert forecast["primary"] is True
+    if selection == "path_only":
+        assert preview["media_type"] == "application/json"
+        assert handoff["result"]["output_path"] == str(
+            tmp_path / "outputs" / run_id / "explicit.json"
+        )
+    else:
+        assert preview["storage_path"] == preview["path"]
+        assert preview["media_type"] == "application/vnd.preview+json"
+        assert preview["size_bytes"] == 2
+        assert preview.get("primary") is (
+            True if selection == "artifact_flag" else None
+        )
+        selected = forecast if selection == "registry" else preview
+        assert Path(selected["storage_path"]) == Path(handoff["result"]["output_path"])
 
     proc = subprocess.run(
         [sys.executable, str(script), "--phase", "postprocess"],
-        input=json.dumps(payload),
+        input=json.dumps(handoff),
         text=True,
         capture_output=True,
-        env=env,
         cwd=repo_root(),
         check=False,
     )
 
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
-    expected_output = (
-        tmp_path / "outputs" / "run-postprocess-outputs" / "postprocessed.json"
-    )
+    expected_output = tmp_path / "outputs" / run_id / "postprocessed.json"
     assert data["status"] == "succeeded"
     assert data["postprocessed"] is True
     assert data["output_path"] == str(expected_output)
@@ -1914,6 +2009,56 @@ def test_inference_worker_build_worker_metadata_includes_empty_model_cache(
     assert metadata["model_cache"]["total_entries"] == 0
 
 
+@pytest.mark.parametrize("workflow_id", ["worker", "nul"])
+def test_model_cache_warmup_lock_serializes_processes(
+    tmp_path, monkeypatch, workflow_id
+):
+    module = load_inference_worker_module()
+    monkeypatch.setenv("PHYSICSNEMO_SERVE_MODEL_CACHE_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("PHYSICSNEMO_SERVE_MODEL_CACHE_LOCK_TIMEOUT_SECS", "0")
+
+    acquire = partial(
+        subprocess.run,
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+from inference_worker import ModelCacheWarmupLock
+
+lock = ModelCacheWarmupLock(sys.argv[1])
+try:
+    with lock:
+        assert lock.prepared()
+except TimeoutError as error:
+    assert lock._handle is None
+    print(error)
+    raise SystemExit(3)
+""",
+            workflow_id,
+        ],
+        cwd=repo_root() / "scripts",
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    with module.ModelCacheWarmupLock(workflow_id) as lock:
+        if os.name == "nt":
+            # Windows reserves NUL even when the file has an extension.
+            assert not lock.lock_path.name.lower().startswith("nul.")
+            assert not lock.marker_path.name.lower().startswith("nul.")
+        assert not lock.prepared()
+        lock.mark_prepared()
+        blocked = acquire()
+        assert blocked.returncode == 3, blocked.stderr
+        assert "Timed out waiting for model cache lock" in blocked.stdout
+
+    acquired = acquire()
+    assert acquired.returncode == 0, acquired.stderr
+
+
 def test_inference_worker_warms_enabled_workflow_and_publishes_registry_state(
     tmp_path: Path, monkeypatch
 ):
@@ -2125,6 +2270,71 @@ def test_inference_worker_builds_legacy_envelope_from_registered_outputs(
             "primary": True,
         }
     ]
+
+
+@pytest.mark.parametrize("mode", ["worker", "direct"])
+def test_legacy_named_artifact_keeps_output_path_with_registered_sidecar(
+    tmp_path: Path, monkeypatch, mode: str
+):
+    plugin_root = create_class_based_json_plugin(tmp_path)
+    write_file(
+        plugin_root / "workflow.py",
+        """from plugin_sdk import PluginWorkflow
+
+
+class ReportWorkflow(PluginWorkflow):
+    def prepare(self, ctx):
+        return {}
+
+    def execute(self, ctx):
+        sidecar = ctx["outputs"].create(
+            "sidecar", filename="sidecar.json", media_type="application/json"
+        )
+        sidecar.write_text('{"sidecar": true}', encoding="utf-8")
+        report = ctx["run_dir"] / "report.json"
+        report.write_text('{"report": true}', encoding="utf-8")
+        return {
+            "output_path": str(report),
+            "artifacts": [{"name": "report", "media_type": "application/json"}],
+        }
+
+
+WORKFLOW = ReportWorkflow()
+""",
+    )
+
+    if mode == "worker":
+        monkeypatch.setenv("PLUGIN_DIR", str(plugin_root.parent))
+        monkeypatch.setenv("DEFAULT_OUTPUT_DIR", str(tmp_path / "outputs"))
+        executor = load_inference_worker_module().WorkflowExecutor(DummyRedis())
+        result = executor.execute(
+            plugin_root.name,
+            "report-run",
+            {},
+            payload={"workflow_id": plugin_root.name},
+        )
+    else:
+        monkeypatch.syspath_prepend(str(repo_root() / "application-cli/src"))
+        from pnms_app import python as python_adapter
+
+        result = python_adapter.run_project(
+            {"root": plugin_root, "plugin": plugin_root},
+            plugin_root / "examples/default_request.json",
+            tmp_path / "run",
+            repository=repo_root(),
+            dev=True,
+        )["result"]
+
+    assert result["status"] == "succeeded"
+    assert [artifact["name"] for artifact in result["artifacts"]] == [
+        "report",
+        "sidecar",
+    ]
+    for artifact in result["artifacts"]:
+        name = artifact["name"]
+        artifact_path = Path(artifact["storage_path"])
+        assert json.loads(artifact_path.read_text()) == {name: True}
+    assert result["artifacts"][0]["storage_path"] == result["output_path"]
 
 
 def test_inference_worker_batch_cancels_items_for_terminal_parent_without_running_hook(
@@ -2652,6 +2862,38 @@ def test_inference_worker_builds_structured_results_envelope_for_direct_execute_
     assert forwarded["execution"]["output_path"] == "/tmp/run-1/result.json"
     assert forwarded["execution"]["outputs"][0]["name"] == "primary"
     assert forwarded["payload"] == {"value": 3}
+
+
+def test_inference_worker_persists_execute_result_only_at_end_of_handoff():
+    worker = load_inference_worker_module()
+    payload = {
+        "run_id": "run-1",
+        "workflow_id": "demo",
+        "stage_context": {
+            "current_stage_id": "first",
+            "current_phase": "execute",
+            "pipeline": [
+                {"id": "first", "phase": "execute", "next": "second"},
+                {
+                    "id": "second",
+                    "phase": "execute",
+                    "queue": "execute.python.test",
+                    "next": "results",
+                },
+                {"id": "results", "phase": "results", "next": None},
+            ],
+        },
+    }
+    success = {"status": "succeeded"}
+    assert not worker._should_persist_run_status_after_execute(payload, success)
+    assert worker._should_persist_run_status_after_execute(
+        payload, {"status": "failed"}
+    )
+    _, forwarded, _ = worker._build_primary_completion(
+        "execute.python.test", payload, success
+    )
+    assert forwarded["stage_context"]["current_stage_id"] == "second"
+    assert worker._should_persist_run_status_after_execute(forwarded, success)
 
 
 def test_inference_worker_handoffs_successful_execute_to_generic_next_stage_with_updates():
@@ -4911,6 +5153,25 @@ def test_plugin_runtime_resolve_manifest_rejects_disabled_workflow(
         resolve_plugin_manifest("disabled-plugin")
 
 
+@pytest.mark.parametrize("separator", [",", os.pathsep])
+def test_plugin_runtime_resolve_manifest_from_path_list(
+    tmp_path, monkeypatch, separator
+):
+    script_dir = repo_root() / "scripts"
+    if str(script_dir) not in sys.path:
+        sys.path.insert(0, str(script_dir))
+
+    from plugin_runtime import resolve_plugin_manifest  # type: ignore
+
+    first = create_class_based_json_plugin(tmp_path, plugin_id="first")
+    second = create_class_based_json_plugin(tmp_path, plugin_id="second")
+    monkeypatch.setenv("PLUGIN_DIR", f"{first}{separator}{second / 'plugin.yaml'}")
+    monkeypatch.delenv("PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID", raising=False)
+
+    assert resolve_plugin_manifest("first")[0] == first
+    assert resolve_plugin_manifest("second")[0] == second
+
+
 def test_inference_worker_resolve_manifest_rejects_disabled_workflow(
     tmp_path: Path, monkeypatch
 ):
@@ -4922,6 +5183,38 @@ def test_inference_worker_resolve_manifest_rejects_disabled_workflow(
 
     with pytest.raises(ValueError, match="disabled-plugin"):
         module._resolve_plugin_manifest("disabled-plugin")
+
+
+def test_inference_worker_resolves_date_like_inline_ingress(
+    tmp_path: Path, monkeypatch
+):
+    module = load_inference_worker_module()
+    manifest_path = tmp_path / "plugin.yaml"
+    write_file(
+        manifest_path,
+        """
+metadata:
+  id: example
+ingress:
+  json_schema_inline:
+    type: object
+    properties:
+      label:
+        const: 0000-01-01
+pipeline:
+  profile: simple
+""",
+    )
+    monkeypatch.setenv("PLUGIN_DIR", str(manifest_path))
+    monkeypatch.setenv("PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID", "example")
+
+    root, manifest = module._resolve_plugin_manifest("example")
+
+    assert root == tmp_path
+    assert manifest["ingress"]["json_schema_inline"]["properties"]["label"] == {
+        "const": "0000-01-01"
+    }
+    assert manifest["pipeline"] == {"profile": "simple"}
 
 
 def test_plugin_runtime_serialize_prepare_result_preserves_raw_operation_dict():
@@ -5103,7 +5396,7 @@ def test_plugin_dev_init_creates_prefetch_json_scaffold_with_explicit_hooks(
     assert '"output_path": str(output_path)' not in workflow_content
     assert '"artifacts": [' not in workflow_content
     assert "def execute(self, ctx):" not in workflow_content
-    assert "output_model = ScaffoldOutput" not in workflow_content
+    assert "output_model = ScaffoldOutput" in workflow_content
     assert "WORKFLOW = ScaffoldWorkflow" in workflow_content
     assert "WORKFLOW = ScaffoldWorkflow()" not in workflow_content
 
@@ -5666,6 +5959,60 @@ def test_plugin_dev_run_example_uses_profile_defaults_for_compact_manifest(
     assert data["doubled"] == 14
 
 
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_plugin_dev_run_local_uses_configured_cargo_target_dir(
+    tmp_path, monkeypatch, relative
+):
+    module = load_plugin_dev_module()
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    monkeypatch.setattr(module, "REPO_ROOT", repository)
+    target = repository / "custom target"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target.name if relative else target))
+    plugin_root = create_class_based_json_plugin(tmp_path)
+
+    plan = module.build_run_local_plan(
+        plugin_root, workspace=tmp_path / "service", port=0, redis_port=0
+    )
+    suffix = ".exe" if os.name == "nt" else ""
+    binaries = {
+        target / "debug" / (name + suffix)
+        for name in ("inference_server", "worker-runtime")
+    }
+    assert binaries <= {Path(process["argv"][0]) for process in plan["processes"]}
+
+    import_checks = []
+
+    def which(name):
+        import_checks.append(name)
+        return name if name == "redis-server" else None
+
+    monkeypatch.setattr(module.shutil, "which", which)
+    monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(
+        module, "_probe_python_module_contract", lambda *_: {"ok": True}
+    )
+
+    with pytest.raises(
+        ValueError, match="Missing built binaries for --skip-build"
+    ) as error:
+        module.ensure_run_local_prerequisites(skip_build=True)
+    assert all(str(path) in str(error.value) for path in binaries)
+
+    def build(argv, *, cwd, **_):
+        assert cwd == repository
+        assert argv[:2] == ["cargo", "build"]
+        assert Path(argv[argv.index("--target-dir") + 1]) == target
+        for binary in binaries:
+            write_file(binary, "binary stub")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(module.subprocess, "run", build)
+    module.build_run_local_binaries()
+    module.ensure_run_local_prerequisites(skip_build=True)
+    assert import_checks == ["redis-server", "redis-server"]
+
+
 def test_plugin_dev_run_local_plan_materializes_generated_example_request(
     tmp_path: Path,
 ):
@@ -5729,6 +6076,85 @@ def test_plugin_dev_run_local_plan_adds_gpu_executor_from_device_probe(tmp_path:
         "execute.python.cpu.demo",
         "execute.python.gpu.demo:gpu:local:demo-device-switch-run-local:0",
     ]
+
+
+def test_pnms_dev_serve_plans_direct_cpu_and_scheduled_gpu_workers(
+    tmp_path: Path, monkeypatch, capsys
+):
+    monkeypatch.syspath_prepend(str(repo_root() / "application-cli/src"))
+    from pnms_app import cli, python
+
+    plugin_root = create_device_switching_json_plugin(tmp_path)
+    manifest_path = plugin_root / "plugin.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["resources"]["defaults"] = {"memory_mb": 1536}
+    stages = manifest["pipeline"]["stages"]
+    # Results terminates the CPU route. Prepare can jump to the GPU route.
+    stages[-1]["next"] = "schedule-gpu"
+    stages.extend(
+        [
+            dict(
+                id="schedule-gpu",
+                phase="schedule",
+                handler="schedule",
+                queue="schedule",
+                next="execute-gpu",
+            ),
+            dict(
+                id="execute-gpu",
+                phase="execute",
+                handler="plugin_phase",
+                queue="execute.python.gpu.demo",
+                next="gpu-results",
+            ),
+            dict(stages[-1], id="gpu-results", next=None),
+        ]
+    )
+    authored = yaml.safe_dump(manifest)
+    manifest_path.write_text(authored, encoding="utf-8")
+    with (plugin_root / "workflow.py").open("a", encoding="utf-8") as workflow:
+        workflow.write(
+            """
+
+
+def prepare(ctx):
+    profile = ctx["resource_profile"]
+    assert profile == {
+        "executor_class": "python.cpu.demo",
+        "gpus_required": 0,
+        "memory_mb": 1536,
+    }
+    if ctx["parameters"]["device_kind"] == "gpu":
+        return {
+            "next_stage_id": "schedule-gpu",
+            "resource_profile": dict(
+                profile, executor_class="python.gpu.demo", gpus_required=1
+            ),
+        }
+    return {"next_stage_id": "execute"}
+"""
+        )
+    monkeypatch.setattr(
+        python, "serve_project", partial(python.serve_project, dry_run=True)
+    )
+
+    status = cli.main(
+        ["serve", str(plugin_root), "--dev", "--repository", str(repo_root())]
+    )
+    captured = capsys.readouterr()
+    assert status == 0, captured.err
+    plan = json.loads(captured.out)
+    runtime = json.loads(Path(plan["runtime_config_path"]).read_text(encoding="utf-8"))
+    cpu = runtime["python_runtime_envs"]["python.cpu.demo"]["launch"]
+    gpu = runtime["python_runtime_envs"]["python.gpu.demo"]["launch"]
+    assert (cpu["device_kind"], cpu["memory_mb"], cpu["replicas"]) == ("cpu", 1536, 1)
+    assert (gpu["device_kind"], gpu["workers_per_device"]) == ("gpu", 1)
+    assert "scheduler" in runtime["roles"]
+    assert plan["execute_registration_streams"] == [
+        "execute.python.cpu.demo",
+        "execute.python.gpu.demo:gpu:local:demo-device-switch-run-local:0",
+    ]
+    assert manifest_path.read_text(encoding="utf-8") == authored
 
 
 def test_plugin_dev_run_local_plan_uses_profile_defaults_for_compact_manifest(
@@ -6376,32 +6802,67 @@ def test_plugin_dev_rejects_unknown_command(tmp_path: Path):
     assert "invalid choice" in proc.stderr.lower()
 
 
-def test_plugin_dev_run_local_dry_run_writes_example_submit_script(tmp_path: Path):
-    plugin_root = create_class_based_json_plugin(tmp_path, plugin_id="run-local-demo")
+@pytest.mark.skipif(
+    os.name != "posix" or not shutil.which("bash") or not shutil.which("curl"),
+    reason="The example script requires Bash and curl",
+)
+def test_plugin_dev_run_local_example_script_submits_json_fixture_with_spaces(
+    tmp_path: Path,
+):
+    plugin_root = create_class_based_json_plugin(
+        tmp_path / "plugin source", plugin_id="run-local-demo"
+    )
     script = repo_root() / "scripts" / "plugin_dev.py"
     workspace = tmp_path / "run-local-workspace"
+    fixture = plugin_root / "fixtures" / "example_request.json"
+    received = []
 
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "run-local",
-            str(plugin_root),
-            "--workspace",
-            str(workspace),
-            "--dry-run",
-        ],
-        text=True,
-        capture_output=True,
-        cwd=repo_root(),
-        check=False,
-    )
+    class CaptureRequest(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            received.append((self.path, self.headers["Content-Type"], body))
+            self.send_response(204)
+            self.end_headers()
 
-    assert proc.returncode == 0, proc.stderr
-    data = json.loads(proc.stdout)
-    assert Path(data["submit_example_script"]).is_file()
-    assert data["example_request"]["content_type"] == "application/json"
-    assert (workspace / "submit_example.sh").is_file()
+    with HTTPServer(("127.0.0.1", 0), CaptureRequest) as server:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "run-local",
+                str(plugin_root),
+                "--workspace",
+                str(workspace),
+                "--port",
+                str(server.server_port),
+                "--dry-run",
+            ],
+            text=True,
+            capture_output=True,
+            cwd=repo_root(),
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(proc.stdout)
+        assert Path(data["submit_example_script"]) == workspace / "submit_example.sh"
+        assert data["example_request"]["content_type"] == "application/json"
+
+        server.timeout = 3
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(server.handle_request)
+            result = subprocess.run(
+                ["bash", data["submit_example_script"]],
+                env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr
+
+    assert received == [
+        ("/v1/infer/run-local-demo/run", "application/json", fixture.read_bytes())
+    ]
 
 
 def test_plugin_dev_init_rejects_existing_directory_without_force(tmp_path: Path):
@@ -6600,10 +7061,14 @@ def test_plugin_dev_check_env_passes_when_requirements_are_met(tmp_path: Path):
     assert all(check["ok"] for check in data["checks"])
 
 
-def test_plugin_dev_run_local_dry_run_builds_workspace_and_launch_plan(tmp_path: Path):
+def test_plugin_dev_run_local_dry_run_builds_workspace_and_launch_plan(
+    tmp_path: Path, monkeypatch
+):
     plugin_root = create_class_based_json_plugin(tmp_path)
     script = repo_root() / "scripts" / "plugin_dev.py"
     workspace = tmp_path / "run-local-workspace"
+    monkeypatch.setenv("REDIS_STREAM_PREFIX", "inherited-redis:")
+    monkeypatch.setenv("STREAM_PREFIX", "inherited-launcher:")
 
     proc = subprocess.run(
         [
@@ -6633,6 +7098,15 @@ def test_plugin_dev_run_local_dry_run_builds_workspace_and_launch_plan(tmp_path:
     runtime_config = json.loads(
         Path(data["runtime_config_path"]).read_text(encoding="utf-8")
     )
+    for process in data["processes"]:
+        if process["name"] != "redis":
+            assert (
+                process["env"]["REDIS_STREAM_PREFIX"] == runtime_config["stream_prefix"]
+            )
+            assert process["env"]["STREAM_PREFIX"] == runtime_config["stream_prefix"]
+    assert data["execute_registration_stream"] == (
+        runtime_config["stream_prefix"] + "execute.python.test"
+    )
     assert set(runtime_config["roles"]) == {"prepare", "results"}
     assert set(runtime_config["streams"]) == {"prepare", "results"}
     assert (
@@ -6656,6 +7130,94 @@ def test_plugin_dev_run_local_dry_run_builds_workspace_and_launch_plan(tmp_path:
         "runtime_env_launcher",
     ]
     assert "curl" in data["example_request"]["command"]
+
+
+@pytest.mark.parametrize("queue", ["123", "1.00", "True"])
+def test_plugin_dev_run_local_dry_run_preserves_scalar_queue_spelling(
+    tmp_path: Path, queue: str
+):
+    plugin_root = create_class_based_json_plugin(tmp_path)
+    manifest_path = plugin_root / "plugin.yaml"
+    authored = manifest_path.read_text(encoding="utf-8").replace(
+        "queue: results", f"queue: {queue}"
+    )
+    manifest_path.write_text(authored, encoding="utf-8")
+    script = repo_root() / "scripts" / "plugin_dev.py"
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "run-local", str(plugin_root), "--dry-run"],
+        text=True,
+        capture_output=True,
+        cwd=repo_root(),
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    runtime_config = json.loads(
+        Path(report["runtime_config_path"]).read_text(encoding="utf-8")
+    )
+    assert queue in runtime_config["streams"]
+    assert runtime_config["roles"]["results"]["inputs"][0]["stream"] == queue
+    assert manifest_path.read_text(encoding="utf-8") == authored
+
+
+def test_plugin_dev_run_local_refreshes_readme_when_reusing_workspace(tmp_path: Path):
+    plugin_root = create_class_based_json_plugin(tmp_path)
+    script = repo_root() / "scripts" / "plugin_dev.py"
+    workspace = tmp_path / "run-local-workspace"
+
+    for port in (17881, 17882):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "run-local",
+                str(plugin_root),
+                "--dry-run",
+                "--workspace",
+                str(workspace),
+                "--port",
+                str(port),
+            ],
+            text=True,
+            capture_output=True,
+            cwd=repo_root(),
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        url = f"http://127.0.0.1:{port}"
+        assert json.loads(proc.stdout)["server_url"] == url
+        assert f"- Server: {url}\n" in (workspace / "README.md").read_text(
+            encoding="utf-8"
+        )
+
+
+def test_plugin_dev_run_local_keeps_parent_search_for_renamed_plugin(tmp_path: Path):
+    plugin_root = create_class_based_json_plugin(tmp_path).rename(tmp_path / "renamed")
+    fixture_manifest = plugin_root / "test-fixture" / "plugin.yaml"
+    write_file(
+        fixture_manifest, (plugin_root / "plugin.yaml").read_text(encoding="utf-8")
+    )
+    script = repo_root() / "scripts" / "plugin_dev.py"
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "run-local", str(plugin_root), "--dry-run"],
+        text=True,
+        capture_output=True,
+        cwd=repo_root(),
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    server = next(
+        process
+        for process in report["processes"]
+        if process["name"] == "inference_server"
+    )
+    assert server["env"]["PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID"] == "demo-json"
+    assert server["env"]["PLUGIN_DIR"] == str(plugin_root.parent)
 
 
 def test_plugin_dev_run_local_dry_run_sets_enabled_plugin_id(tmp_path: Path):
@@ -7007,14 +7569,17 @@ def test_plugin_dev_run_local_dry_run_includes_scheduler_when_pipeline_declares_
 
 
 @pytest.mark.parametrize(
-    ("pipeline_profile", "expected_phases"),
+    ("pipeline_profile", "explicit_stages", "expected_phases"),
     [
-        ("prefetch", ["prepare", "prefetch", "execute", "results"]),
+        ("prefetch", False, ["prepare", "prefetch", "execute", "results"]),
+        ("postprocess", True, ["prepare", "execute", "postprocess", "results"]),
     ],
+    ids=["compact-prefetch", "expanded-postprocess"],
 )
 def test_plugin_dev_run_local_dry_run_rewrites_cpu_compact_pipeline_without_scheduler(
     tmp_path: Path,
     pipeline_profile: str,
+    explicit_stages: bool,
     expected_phases: list[str],
 ):
     plugin_root = create_class_based_json_plugin(
@@ -7027,6 +7592,12 @@ def test_plugin_dev_run_local_dry_run_rewrites_cpu_compact_pipeline_without_sche
         manifest["pipeline"] = {"profile": pipeline_profile}
 
     update_manifest(plugin_root, use_compact_profile)
+    manifest_path = plugin_root / "plugin.yaml"
+    if explicit_stages:
+        module = load_plugin_dev_module()
+        manifest = module.load_plugin_manifest(manifest_path)
+        manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    authored = manifest_path.read_bytes()
 
     proc = subprocess.run(
         [
@@ -7068,9 +7639,53 @@ def test_plugin_dev_run_local_dry_run_rewrites_cpu_compact_pipeline_without_sche
     runtime_manifest = yaml.safe_load(
         (runtime_plugin_root / "plugin.yaml").read_text(encoding="utf-8")
     )
-    assert [
-        stage["phase"] for stage in runtime_manifest["pipeline"]["stages"]
-    ] == expected_phases
+    stages = runtime_manifest["pipeline"]["stages"]
+    assert [stage["phase"] for stage in stages] == expected_phases
+    assert [stage["next"] for stage in stages] == [
+        *(stage["id"] for stage in stages[1:]),
+        None,
+    ]
+    assert manifest_path.read_bytes() == authored
+
+
+def test_plugin_dev_run_local_dry_run_preserves_authored_results_queue_ownership(
+    tmp_path: Path,
+):
+    module = load_plugin_dev_module()
+    plugin_root = tmp_path / "demo"
+    module.init_plugin(plugin_root, pipeline_profile="postprocess")
+    manifest_path = plugin_root / "plugin.yaml"
+    manifest = module.load_plugin_manifest(manifest_path)
+    prepare, _, execute, postprocess, results = manifest["pipeline"]["stages"]
+    prepare.update(queue="results", next=execute["id"])
+    results["queue"] = "demo:results"
+    manifest["pipeline"] = {"stages": [prepare, execute, postprocess, results]}
+    authored = yaml.safe_dump(manifest)
+    manifest_path.write_text(authored, encoding="utf-8")
+
+    script = repo_root() / "scripts" / "plugin_dev.py"
+    proc = subprocess.run(
+        [sys.executable, str(script), "run-local", str(plugin_root), "--dry-run"],
+        text=True,
+        capture_output=True,
+        cwd=repo_root(),
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    runtime_config = json.loads(
+        Path(report["runtime_config_path"]).read_text(encoding="utf-8")
+    )
+    assert {
+        role: [spec["stream"] for spec in config["inputs"]]
+        for role, config in runtime_config["roles"].items()
+    } == {
+        "prepare": ["results"],
+        "postprocess": ["postprocess"],
+        "results": ["demo:results"],
+    }
+    assert manifest_path.read_text(encoding="utf-8") == authored
 
 
 def test_plugin_dev_run_local_dry_run_includes_collect_with_scheduler(
@@ -7326,8 +7941,9 @@ def test_plugin_dev_run_local_rejects_not_ready_plugin(tmp_path: Path):
     assert "plugin_dev.py check-env" in proc.stderr
 
 
+@pytest.mark.parametrize("server_exit", [None, 98])
 def test_plugin_dev_run_local_stack_waits_for_server_port_and_worker_registration(
-    monkeypatch,
+    monkeypatch, capsys, server_exit
 ):
     module = load_plugin_dev_module()
     events: list[tuple] = []
@@ -7337,6 +7953,8 @@ def test_plugin_dev_run_local_stack_waits_for_server_port_and_worker_registratio
             self.name = name
 
         def poll(self):
+            if self.name == "inference_server":
+                return server_exit
             return None
 
         def terminate(self):
@@ -7405,7 +8023,15 @@ def test_plugin_dev_run_local_stack_waits_for_server_port_and_worker_registratio
         },
     }
 
-    module.run_local_stack(plan)
+    if server_exit is None:
+        module.run_local_stack(plan)
+        assert "Local stack ready" in capsys.readouterr().out
+    else:
+        with pytest.raises(
+            RuntimeError, match=f"inference_server.*exited.*code {server_exit}"
+        ):
+            module.run_local_stack(plan)
+        assert "Local stack ready" not in capsys.readouterr().out
 
     assert not hasattr(module, "_wait_for_http_ready")
     assert ("tcp", "127.0.0.1", 16379, 10) in events
@@ -7453,36 +8079,68 @@ def test_plugin_dev_terminate_processes_suppresses_interrupts_during_cleanup():
     assert ("kill", "runtime_env_launcher") in events
 
 
+@pytest.mark.parametrize(
+    "execute_handoff", [False, True], ids=["postprocess", "execute-handoff"]
+)
 def test_plugin_dev_run_local_postprocess_stack_serves_structured_results(
     tmp_path: Path,
+    execute_handoff: bool,
 ):
     module = load_plugin_dev_module()
     script = repo_root() / "scripts" / "plugin_dev.py"
-    plugin_root = tmp_path / "local-e2e-postprocess-plugin"
     workspace = tmp_path / "run-local-e2e"
+    started = tmp_path / "second-execute-started"
+    release = tmp_path / "release-second-execute"
+    if execute_handoff:
+        plugin_root = create_class_based_json_plugin(tmp_path)
 
-    init_proc = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "init",
-            str(plugin_root),
-            "--pipeline",
-            "postprocess",
-        ],
-        text=True,
-        capture_output=True,
-        cwd=repo_root(),
-        check=False,
-    )
-    assert init_proc.returncode == 0, init_proc.stderr
-    # This e2e checks postprocess/result serving; avoid scheduler admission here.
-    update_manifest(
-        plugin_root,
-        lambda manifest: manifest["pipeline"].update(
-            {"profile": "simple", "options": {"postprocess": True}}
-        ),
-    )
+        def add_second_execute(manifest):
+            stages = manifest["pipeline"]["stages"]
+            execute = stages[1]
+            stages.insert(2, {**execute, "id": "execute-again"})
+            execute["next"] = "execute-again"
+
+        update_manifest(plugin_root, add_second_execute)
+        workflow = plugin_root / "workflow.py"
+        workflow.write_text(
+            workflow.read_text().replace(
+                "    def execute(self, ctx):\n",
+                f"""    def execute(self, ctx):
+        if ctx["stage_context"]["current_stage_id"] == "execute-again":
+            import time
+            Path({str(started)!r}).touch()
+            deadline = time.monotonic() + 30
+            while not Path({str(release)!r}).is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert Path({str(release)!r}).is_file(), "test gate timed out"
+            return {{"status": "failed", "error": "second execute failed"}}
+""",
+            )
+        )
+    else:
+        plugin_root = tmp_path / "local-e2e-postprocess-plugin"
+        init_proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "init",
+                str(plugin_root),
+                "--pipeline",
+                "postprocess",
+            ],
+            text=True,
+            capture_output=True,
+            cwd=repo_root(),
+            check=False,
+        )
+        assert init_proc.returncode == 0, init_proc.stderr
+        # Exercise postprocess/result serving without scheduler admission.
+        update_manifest(
+            plugin_root,
+            lambda manifest: manifest["pipeline"].update(
+                {"profile": "simple", "options": {"postprocess": True}}
+            ),
+        )
 
     try:
         module.ensure_run_local_prerequisites(skip_build=False)
@@ -7568,13 +8226,26 @@ def test_plugin_dev_run_local_postprocess_stack_serves_structured_results(
         )
         assert run_status == 202
         run_id = run_response["run_id"]
+        run_url = f"{plan['server_url']}/v1/infer/{plan['workflow_id']}/{run_id}"
+
+        if execute_handoff:
+            deadline = time.monotonic() + 20
+            while not started.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert started.is_file(), "second execute stage never started"
+            status_code, running, _ = request_json(f"{run_url}/status")
+            assert status_code == 200
+            assert running["status"] not in {"succeeded", "failed", "cancelled"}
+            assert running["stage"] not in {"completed", "failed", "cancelled"}
+            with pytest.raises(urllib.error.HTTPError) as unavailable:
+                request_json(f"{run_url}/results")
+            assert unavailable.value.code == 404
+            release.touch()
 
         deadline = time.time() + 30
         final_status = None
         while time.time() < deadline:
-            status_code, status_payload, _ = request_json(
-                f"{plan['server_url']}/v1/infer/{plan['workflow_id']}/{run_id}/status"
-            )
+            status_code, status_payload, _ = request_json(f"{run_url}/status")
             assert status_code == 200
             final_status = status_payload
             stage = str(status_payload.get("stage") or "")
@@ -7592,6 +8263,26 @@ def test_plugin_dev_run_local_postprocess_stack_serves_structured_results(
             )
 
         assert final_status is not None
+        if execute_handoff:
+            assert final_status["status"] == "failed"
+            # The status and result keys can become visible on separate polls.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    result_status, result_payload, _ = request_json(
+                        f"{run_url}/results"
+                    )
+                    break
+                except urllib.error.HTTPError as error:
+                    if error.code != 404 or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            assert result_status == 200
+            execution = result_payload.get("execution", result_payload)
+            assert execution["status"] == "failed"
+            assert execution["error"] == "second execute failed"
+            assert not execution.get("output_path")
+            return
         assert final_status.get("status") == "succeeded"
 
         result_status, result_payload, _ = request_json(
@@ -7628,6 +8319,7 @@ def test_plugin_dev_run_local_postprocess_stack_serves_structured_results(
         assert artifact_headers.get("content-type") == "application/json"
         assert artifact_bytes == b'{"ok": true}'
     finally:
+        release.touch()
         module._terminate_processes(processes)
         for log_handle in log_handles:
             log_handle.close()

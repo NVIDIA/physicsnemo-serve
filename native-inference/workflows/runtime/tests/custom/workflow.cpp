@@ -56,14 +56,15 @@ class Custom final : public Workflow {
     const auto* data = static_cast<const float*>(output.data);
     std::vector<float> predictions(data,data+output.byte_size/sizeof(float));
     for (auto& value : predictions) value = value * multiplier + offset;
-    std::ofstream file(context.output_path("custom.f32"),std::ios::binary);
+    const auto artifact_path = parameters.value("artifact_path", "custom.f32");
+    std::ofstream file(context.output_path(artifact_path),std::ios::binary);
     file.write(reinterpret_cast<const char*>(predictions.data()),predictions.size()*sizeof(float));
     file.close();
     const auto artifact_name = mode == "artifact-space" ? "custom field.f32" :
         mode == "artifact-long" ? std::string(129,'a') : "custom.f32";
     const auto media_type = mode == "media-newline" ? "application/octet-stream\r\nX-Test: invalid" :
         "application/octet-stream";
-    context.register_output("custom.f32",artifact_name,media_type,true);
+    context.register_output(artifact_path,artifact_name,media_type,true);
     return {nlohmann::json{{"values",predictions}}.dump(),metadata.dump()};
   }
  private:

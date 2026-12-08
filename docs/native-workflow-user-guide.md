@@ -67,6 +67,8 @@ request/response codecs. For `custom.v1`, the generated `Workflow::run` receives
 canonical parameters and calls `context.infer("primary", {input})`. Copy tensor
 outputs into owned values before the inference result is destroyed. Domain
 preprocessing and postprocessing belong in this C++ adapter.
+The native workflow host requires static FP32 inputs and outputs for every model
+loaded by either adapter.
 
 Custom adapters can read the selected HTTP operation with `context.operation()`.
 If the manifest declares multiple operations, add a required qualification case
@@ -133,7 +135,12 @@ Deployment also checks driver bounds and available memory.
 
 Set `runtime.artifact_root` to a dedicated directory beneath `/outputs` so
 uploads and results persist on the volume and retention stays within that
-workflow's directory.
+workflow's directory. PNMS native images default to `/outputs/native-workflows`
+and reserve `/outputs/.pnms` for service state. When building an existing plugin
+with PNMS, the image uses any `runtime.artifact_root` and `runtime.input_cache`
+authored in its release profile. Use an input cache beneath `/outputs` to persist
+downloaded inputs across container launches. Local `pnms serve --dev` uses paths
+in its host workspace unless the project sets a host `serve.artifact_root`.
 
 Model and workflow identities are separate. An API or Rust change can reuse a
 verified model when its compilation inputs are unchanged; it still requires a

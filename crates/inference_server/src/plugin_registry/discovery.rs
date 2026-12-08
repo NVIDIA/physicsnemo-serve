@@ -13,6 +13,12 @@ where
         return Vec::new();
     };
 
+    // An existing explicit manifest may contain path-list separators.
+    let path = Path::new(&env_value);
+    if is_plugin_manifest(path) {
+        return vec![path.to_path_buf()];
+    }
+
     let path_separator = if cfg!(windows) { ';' } else { ':' };
     let normalized = env_value.replace(',', &path_separator.to_string());
     let mut seen = HashSet::new();
@@ -41,6 +47,19 @@ pub fn discover_plugins_with_enabled_id(
 
     for plugin_dir in sorted_plugin_dirs {
         if !plugin_dir.exists() {
+            continue;
+        }
+
+        // A manifest file selects one plugin, while a directory also searches its children.
+        if is_plugin_manifest(&plugin_dir) {
+            let root = plugin_dir
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            if seen_roots.insert(root.clone()) {
+                candidate_roots.push(root);
+            }
             continue;
         }
 
@@ -126,6 +145,12 @@ pub fn discover_plugins_with_enabled_id(
     }
 
     Ok(plugins)
+}
+
+fn is_plugin_manifest(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == DEFAULT_PLUGIN_MANIFEST_NAME)
+        && path.is_file()
 }
 
 pub fn plugin_manifest_path(root: &Path) -> PathBuf {

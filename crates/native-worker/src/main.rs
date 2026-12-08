@@ -84,6 +84,12 @@ async fn native_main() -> anyhow::Result<()> {
         std::env::var("NATIVE_DEPLOYMENT_ID").unwrap_or_else(|_| config.workflow_id().into());
     let slot = std::env::var("NATIVE_WORKER_SLOT").unwrap_or_else(|_| "0".into());
     let (field, stream) = config.stream_identity(&deployment, &slot)?;
+    let runtime_config_path = std::env::var_os("WORKER_RUNTIME_CONFIG");
+    let history_streams = history_streams(
+        runtime_config_path.as_deref().map(std::path::Path::new),
+        &prefix,
+        &stream,
+    )?;
     let qm = scicomp_rq::QueueManager::from_env().await?;
     let mut metadata = serde_json::to_value(admitted)?;
     metadata["stream"] = json!(format!("{prefix}{stream}"));
@@ -157,8 +163,6 @@ async fn native_main() -> anyhow::Result<()> {
         }
     }
     let startup_deadline = Instant::now() + Duration::from_secs(config.startup_timeout_seconds());
-    let history_streams =
-        ["schedule", stream.as_str(), "release", "results"].map(|name| format!("{prefix}{name}"));
     let (registration, mut history_cursor) =
         register_worker(&qm, field, metadata, &history_streams, startup_deadline).await?;
     let registration = Arc::new(registration);
@@ -239,6 +243,39 @@ async fn native_main() -> anyhow::Result<()> {
     }
     result?;
     cleanup
+}
+
+#[cfg(any(feature = "cpp", test))]
+fn history_streams(
+    runtime_config_path: Option<&std::path::Path>,
+    prefix: &str,
+    native_stream: &str,
+) -> anyhow::Result<[String; 4]> {
+    use anyhow::Context;
+    use worker_runtime::config::load_config_from_file;
+
+    let schedule = if let Some(path) = runtime_config_path {
+        let runtime = load_config_from_file(path)?;
+        runtime
+            .validate()
+            .with_context(|| format!("invalid worker runtime config '{}'", path.display()))?;
+        // The scheduler uses its first input for requests and its second for releases.
+        let input = runtime
+            .resolve_role("scheduler")?
+            .inputs
+            .first()
+            .context("scheduler has no schedule stream")?;
+        format!("{}{}", runtime.stream_prefix, input.stream)
+    } else {
+        // Standalone workers may be launched without a shared runtime config.
+        format!("{prefix}schedule")
+    };
+    Ok([
+        schedule,
+        format!("{prefix}{native_stream}"),
+        format!("{prefix}release"),
+        format!("{prefix}results"),
+    ])
 }
 
 #[cfg(any(feature = "cpp", test))]
@@ -409,6 +446,131 @@ mod test_support;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const PACKAGED_RUNTIME: &str =
+        include_str!("../../../native-inference/deploy/worker_runtime_config.json");
+
+    async fn check_schedule_history(scheduler_prefix: &str, native_prefix: &str, queue: &str) {
+        let runtime_file = tempfile::NamedTempFile::new().unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(PACKAGED_RUNTIME).unwrap();
+        config["stream_prefix"] = json!(scheduler_prefix);
+        config["streams"][0] = json!(queue);
+        config["roles"]["scheduler"]["inputs"][0]["stream"] = json!(queue);
+        std::fs::write(runtime_file.path(), config.to_string()).unwrap();
+
+        let (_redis, qm) = test_support::spawn_test_queue_manager("native schedule history").await;
+        let mut connection = qm.connection();
+        let _: () = redis::cmd("CONFIG")
+            .arg(("SET", "stream-node-max-entries", 1))
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let streams = [
+            format!("{scheduler_prefix}{queue}"),
+            format!("{native_prefix}execute.native"),
+            format!("{native_prefix}release"),
+            format!("{native_prefix}results"),
+            format!("other:{queue}"),
+        ];
+        // With a custom queue, the conventional schedule key is also unrelated.
+        let streams = streams
+            .into_iter()
+            .chain((queue != "schedule").then(|| format!("{native_prefix}schedule")));
+        let streams: Vec<_> = streams.collect();
+        for stream in &streams {
+            let _: () = redis::pipe()
+                .cmd("XADD")
+                .arg((stream, "1-0", "payload", "acknowledged"))
+                .ignore()
+                .cmd("XADD")
+                .arg((stream, "2-0", "payload", "pending"))
+                .ignore()
+                .cmd("XADD")
+                .arg((stream, "3-0", "payload", "undelivered"))
+                .ignore()
+                .cmd("XGROUP")
+                .arg(("CREATE", stream, "reader", "0"))
+                .ignore()
+                .cmd("XREADGROUP")
+                .arg((
+                    "GROUP", "reader", "worker", "COUNT", 2, "STREAMS", stream, ">",
+                ))
+                .ignore()
+                .cmd("XACK")
+                .arg((stream, "reader", "1-0"))
+                .ignore()
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+
+        let cleanup_streams =
+            history_streams(Some(runtime_file.path()), native_prefix, "execute.native").unwrap();
+        let (registration, _) = register_worker(
+            &qm,
+            "test:worker".into(),
+            json!({"workflow_id":"test","stream":streams[1]}),
+            &cleanup_streams,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        for (index, stream) in streams.iter().enumerate() {
+            let retained: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+                .arg((stream, "-", "+"))
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let ids: Vec<_> = retained.ids.iter().map(|row| row.id.as_str()).collect();
+            let expected: &[_] = if index < 4 {
+                &["2-0", "3-0"]
+            } else {
+                &["1-0", "2-0", "3-0"]
+            };
+            assert_eq!(ids, expected, "{stream}");
+        }
+        registration.release().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_prunes_authored_schedule_history() {
+        check_schedule_history("tenant:", "tenant:", "job_schedule").await;
+    }
+
+    #[tokio::test]
+    async fn worker_uses_the_scheduler_config_prefix_for_schedule_history() {
+        check_schedule_history("scheduler:", "worker:", "job_schedule").await;
+    }
+
+    #[tokio::test]
+    async fn worker_prunes_default_schedule_history() {
+        check_schedule_history("physicsnemo:", "physicsnemo:", "schedule").await;
+    }
+
+    #[test]
+    fn worker_without_runtime_config_uses_legacy_streams() {
+        assert_eq!(
+            history_streams(None, "physicsnemo:", "execute.native").unwrap(),
+            [
+                "physicsnemo:schedule",
+                "physicsnemo:execute.native",
+                "physicsnemo:release",
+                "physicsnemo:results",
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_rejects_an_invalid_explicit_runtime_config() {
+        let runtime_file = tempfile::NamedTempFile::new().unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(PACKAGED_RUNTIME).unwrap();
+        config["roles"]["scheduler"]["inputs"][0]["stream"] = json!("unlisted");
+        std::fs::write(runtime_file.path(), config.to_string()).unwrap();
+        let error = history_streams(Some(runtime_file.path()), "physicsnemo:", "execute.native")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("'unlisted' not found in stream inventory"));
+    }
 
     #[tokio::test]
     async fn worker_registers_when_old_consumed_history_fills_redis() {

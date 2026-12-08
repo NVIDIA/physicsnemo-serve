@@ -34,6 +34,7 @@ from plugin_runtime import (  # noqa: E402
     legacy_artifacts_from_outputs,
     load_plugin_manifest,
     load_plugin_module,
+    merge_artifact_lists,
     merge_registered_outputs_into_result,
     resolve_phase_hook,
     serialize_postprocess_result,
@@ -522,13 +523,13 @@ def _invoke_phase(
         if result_ops:
             raise ValueError("Direct inference does not support postprocess result_ops")
         result = merge_registered_outputs_into_result(result, payload["outputs"])
-        result["artifacts"] = _merge_artifact_lists(
+        result["artifacts"] = merge_artifact_lists(
             result.get("artifacts"),
             legacy_artifacts_from_outputs(payload["outputs"]),
         )
         prior_result = payload.get("result")
         if isinstance(prior_result, dict):
-            result["artifacts"] = _merge_artifact_lists(
+            result["artifacts"] = merge_artifact_lists(
                 prior_result.get("artifacts"), result.get("artifacts")
             )
             for field in (
@@ -541,33 +542,6 @@ def _invoke_phase(
                 if field not in result and field in prior_result:
                     result[field] = prior_result[field]
     return result
-
-
-def _merge_artifact_lists(prior: Any, current: Any) -> list[Any]:
-    """Preserve execute artifacts and overlay matching postprocess outputs."""
-    merged: list[Any] = []
-    positions: dict[tuple[str, str], int] = {}
-    for artifact in [
-        *(prior if isinstance(prior, list) else []),
-        *(current if isinstance(current, list) else []),
-    ]:
-        if not isinstance(artifact, dict):
-            if artifact not in merged:
-                merged.append(artifact)
-            continue
-        path = str(artifact.get("storage_path") or artifact.get("path") or "")
-        name = str(artifact.get("name") or "")
-        key = (path, name)
-        if not any(key):
-            if artifact not in merged:
-                merged.append(artifact)
-            continue
-        if key in positions:
-            merged[positions[key]] = artifact
-        else:
-            positions[key] = len(merged)
-            merged.append(artifact)
-    return merged
 
 
 def _supports_explicit_contract(hook: Any) -> bool:

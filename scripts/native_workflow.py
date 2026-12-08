@@ -174,7 +174,7 @@ def inventory(root, *, exclude_subtree=None):
     return result
 
 
-def _schema(root, container, key):
+def _schema(root, container, key, *, check_schema=None):
     inline = container.get(key + "_inline")
     if inline is None:
         inline = read_json(contained(root, container.get(key), key))
@@ -194,7 +194,10 @@ def _schema(root, container, key):
                 check_references(item)
 
     check_references(inline)
-    validator_for(inline).check_schema(inline)
+    if check_schema is None:
+        validator_for(inline).check_schema(inline)
+    else:
+        check_schema(inline)
     return inline
 
 

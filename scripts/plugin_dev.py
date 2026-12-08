@@ -12,13 +12,17 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import socket
 import shutil
 import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any
 
 import yaml
@@ -33,8 +37,14 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
+from pipeline_runtime_config import (  # noqa: E402
+    build_runtime_config,
+    direct_execute_stages,
+    restore_timestamp_queues,
+)
 from plugin_runtime import (  # noqa: E402
     DEFAULT_EXECUTOR_CLASS,
+    PluginManifestLoader,
     build_context,
     build_postprocess_context,
     build_prepare_context,
@@ -44,6 +54,7 @@ from plugin_runtime import (  # noqa: E402
     load_plugin_manifest,
     load_plugin_module,
     plugin_phases_from_manifest,
+    primary_artifact_path,
     read_json_file,
     resolve_phase_hook,
     serialize_postprocess_result,
@@ -435,14 +446,22 @@ def init_plugin(
 
 
 def validate_plugin(
-    plugin_root: Path, *, release_profile: str | None = None
+    plugin_root: Path,
+    *,
+    release_profile: str | None = None,
+    validate_request_example: Callable[[dict[str, Any]], None] | None = None,
+    loaded_contract: tuple[dict[str, Any], str, Any] | None = None,
+    allow_boolean_request_schemas: bool = False,
 ) -> dict[str, Any]:
-    manifest, workflow_id, module = _load_plugin_contract(plugin_root)
+    if loaded_contract is None:
+        loaded_contract = _load_plugin_contract(plugin_root)
+    manifest, workflow_id, module = loaded_contract
     request_schemas, result_schema = _load_schema_documents(
         plugin_root,
         manifest,
         workflow_id=workflow_id,
         module=module,
+        allow_boolean_request_schemas=allow_boolean_request_schemas,
     )
 
     _validate_readiness_config(manifest)
@@ -454,12 +473,17 @@ def validate_plugin(
         for phase in phases:
             resolve_phase_hook(module, workflow_id, phase)
 
-    _validate_example_request_fixture(plugin_root, manifest, request_schemas)
+    if validate_request_example is None:
+        _validate_example_request_fixture(plugin_root, manifest, request_schemas)
+    else:
+        validate_request_example(request_schemas)
     _validate_expected_result_fixture(plugin_root, result_schema)
 
-    # Build the example payload as part of validation to catch missing fixture files
-    # and malformed multipart fixture structure early.
-    build_example_payload(plugin_root, manifest)
+    if validate_request_example is None:
+        # Catch missing fixture files and malformed multipart fixture structure early.
+        build_example_payload(plugin_root, manifest)
+    else:
+        _first_stage(manifest)
 
     report = {
         "plugin_root": str(plugin_root),
@@ -640,12 +664,48 @@ def run_local_plugin(
     skip_build: bool,
     bootstrap_python_bindings: bool,
     dry_run: bool,
+    stage_runtime_copy: Callable[[], Path] | None = None,
+    select_plugin_manifest: bool = False,
+    preserve_workspace: bool = False,
+    service_bin_dir: Path | None = None,
+    resolve_request_ingress: Callable[[Path, bytes], dict[str, Any]] | None = None,
+    validate_contract: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
-    if load_plugin_manifest(plugin_root / "plugin.yaml")["runtime"]["kind"] == "cpp":
+    def prepare_launch() -> None:
+        if bootstrap_python_bindings:
+            bootstrap_python(dry_run=False)
+        ensure_run_local_prerequisites(
+            skip_build=skip_build, service_bin_dir=service_bin_dir
+        )
+        if not skip_build:
+            build_run_local_binaries()
+
+    # The offline ingress reader needs the server before it can load the manifest.
+    build_before_manifest = (
+        resolve_request_ingress is not None and not skip_build and not dry_run
+    )
+    if build_before_manifest:
+        prepare_launch()
+        # Validate with the same Cargo-built server that will listen for HTTP.
+        os.environ["PNMS_SERVICE_BIN_DIR"] = str(
+            _run_local_binary_path("inference_server", service_bin_dir).parent
+        )
+
+    manifest_path = plugin_root / "plugin.yaml"
+    manifest = load_plugin_manifest(
+        manifest_path, resolve_request_ingress=resolve_request_ingress
+    )
+    if manifest["runtime"]["kind"] == "cpp":
         raise ValueError(
             "Native execution requires the packaged native-worker deployment"
         )
-    validate_plugin(plugin_root)
+    admitted_request = None
+    if validate_contract is None:
+        validate_plugin(plugin_root)
+        normalized_manifest = _legacy_run_local_queue_override(manifest, manifest_path)
+    else:
+        admitted_request = validate_contract(manifest)
+        normalized_manifest = manifest
 
     environment = check_env_plugin(plugin_root)
     if environment["status"] != "ready":
@@ -666,8 +726,14 @@ def run_local_plugin(
         workspace=workspace,
         port=port,
         redis_port=redis_port,
+        stage_runtime_copy=stage_runtime_copy,
+        select_plugin_manifest=select_plugin_manifest,
+        preserve_workspace=preserve_workspace,
+        service_bin_dir=service_bin_dir,
+        normalized_manifest=normalized_manifest,
+        admitted_request=admitted_request,
     )
-    write_run_local_workspace(plan)
+    write_run_local_workspace(plan, preserve_workspace=preserve_workspace)
 
     if dry_run:
         return {
@@ -675,15 +741,34 @@ def run_local_plugin(
             **plan_to_json(plan),
         }
 
-    if bootstrap_python_bindings:
-        bootstrap_python(dry_run=False)
-
-    ensure_run_local_prerequisites(skip_build=skip_build)
-    if not skip_build:
-        build_run_local_binaries()
+    if not build_before_manifest:
+        prepare_launch()
 
     run_local_stack(plan)
     return {"status": "completed", **plan_to_json(plan)}
+
+
+def _legacy_run_local_queue_override(
+    manifest: dict[str, Any], manifest_path: Path
+) -> dict[str, Any] | None:
+    stages = _pipeline_stages(manifest)
+    scalar_types = (bool, int, float)
+    if not any(type(stage.get("queue")) in scalar_types for stage in stages):
+        return None
+
+    # The Rust server reads queues as strings, preserving spellings such as 1.00.
+    class QueueTextLoader(PluginManifestLoader):
+        pass
+
+    for tag in ("bool", "int", "float"):
+        QueueTextLoader.add_constructor(
+            f"tag:yaml.org,2002:{tag}", yaml.SafeLoader.construct_scalar
+        )
+    authored = yaml.load(manifest_path.read_text(encoding="utf-8"), QueueTextLoader)
+    for stage, raw in zip(stages, authored["pipeline"]["stages"], strict=True):
+        if type(stage.get("queue")) in scalar_types:
+            stage["queue"] = raw["queue"]
+    return manifest
 
 
 def _request_fixture_candidates(plugin_root: Path, content_type: str) -> list[Path]:
@@ -900,6 +985,8 @@ def build_example_payload(
     plugin_root: Path,
     manifest: dict[str, Any],
     run_id: str | None = None,
+    *,
+    admitted_request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     workflow_id = _manifest_id(manifest)
     content_type = _default_content_type(manifest)
@@ -907,7 +994,13 @@ def build_example_payload(
         manifest.get("ingress", {}).get("operations", {}).get("default", "run")
     )
 
-    if content_type == "application/json":
+    if admitted_request is not None:
+        request = admitted_request["request"]
+        raw_fields = request["raw_fields"]
+        input_artifacts = request["input_artifacts"]
+        operation = admitted_request["operation"]
+        parameters = admitted_request["parameters"]
+    elif content_type == "application/json":
         request_body, _request_path = _load_or_generate_json_example_request(
             plugin_root,
             manifest,
@@ -917,7 +1010,7 @@ def build_example_payload(
         operation = str(raw_fields.get("operation", operation_default))
         parameters = dict(raw_fields)
         parameters.pop("operation", None)
-        input_artifacts: list[dict[str, Any]] = []
+        input_artifacts = []
     elif content_type == "multipart/form-data":
         fixture_path = _request_fixture_path(plugin_root, content_type)
         fixture = read_json_file(fixture_path)
@@ -945,21 +1038,24 @@ def build_example_payload(
         )
 
     run_id = run_id or f"example-{uuid.uuid4()}"
-    resources = manifest.get("resources", {})
-    resource_defaults = (
-        resources.get("defaults", {}) if isinstance(resources, dict) else {}
-    )
-    resource_profile = (
-        {
-            "executor_class": manifest.get("runtime", {}).get("executor_class"),
-            "device_kind": resource_defaults.get("device_kind"),
-            "gpus_required": resource_defaults.get("gpus_required"),
-            "memory_mb": resource_defaults.get("memory_mb"),
-            "cpu_cores": resource_defaults.get("cpu_cores"),
-        }
-        if resource_defaults
-        else None
-    )
+    if admitted_request is not None:
+        resource_profile = admitted_request["resource_profile"]
+    else:
+        resources = manifest.get("resources", {})
+        resource_defaults = (
+            resources.get("defaults", {}) if isinstance(resources, dict) else {}
+        )
+        resource_profile = (
+            {
+                "executor_class": manifest.get("runtime", {}).get("executor_class"),
+                "device_kind": resource_defaults.get("device_kind"),
+                "gpus_required": resource_defaults.get("gpus_required"),
+                "memory_mb": resource_defaults.get("memory_mb"),
+                "cpu_cores": resource_defaults.get("cpu_cores"),
+            }
+            if resource_defaults
+            else None
+        )
     payload = {
         "run_id": run_id,
         "workflow_id": workflow_id,
@@ -1069,25 +1165,68 @@ def _load_runtime_publish_role_config_from_env() -> dict[str, Any] | None:
     return copy.deepcopy(config)
 
 
+def _reserve_run_local_workspace(workspace: Path) -> Path:
+    # Authored paths and earlier sessions can occupy any of these runtime paths.
+    managed_paths = (
+        "runtime_config.json",
+        "submit_example.sh",
+        "generated_request.json",
+        "commands.json",
+        "artifacts",
+        "outputs",
+    )
+    if not any(os.path.lexists(workspace / name) for name in managed_paths):
+        # Reserve the usual layout atomically if another PNMS session starts here.
+        try:
+            (workspace / "logs").mkdir()
+        except FileExistsError:
+            pass
+        else:
+            return workspace
+    return Path(mkdtemp(prefix="serve-", dir=workspace))
+
+
 def build_run_local_plan(
     plugin_root: Path,
     *,
     workspace: Path | None,
     port: int,
     redis_port: int,
+    stage_runtime_copy: Callable[[], Path] | None = None,
+    select_plugin_manifest: bool = False,
+    preserve_workspace: bool = False,
+    service_bin_dir: Path | None = None,
+    normalized_manifest: dict[str, Any] | None = None,
+    admitted_request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    manifest, workflow_id, _module = _load_plugin_contract(plugin_root)
+    if normalized_manifest is None:
+        manifest, workflow_id, _module = _load_plugin_contract(plugin_root)
+    else:
+        manifest = normalized_manifest
+        workflow_id = _manifest_id(manifest)
     if manifest["runtime"]["kind"] == "cpp":
         raise ValueError(
             "Native execution requires the packaged native-worker deployment"
         )
-    execute_profiles = _derive_run_local_execute_worker_profiles(plugin_root, manifest)
+    manifest["pipeline"]["stages"] = restore_timestamp_queues(
+        _pipeline_stages(manifest), plugin_root / "plugin.yaml"
+    )
+    execute_profiles = _derive_run_local_execute_worker_profiles(
+        plugin_root, manifest, admitted_request=admitted_request
+    )
+    device_kinds = {
+        profile["device_kind"].strip().lower() for profile in execute_profiles
+    }
+    cpu_only = device_kinds == {"cpu"}
+    use_pnms_profile_rules = admitted_request is not None
     workspace_root = workspace or (
         plugin_root
         / ".run-local"
         / f"session-{int(time.time())}-{uuid.uuid4().hex[:8]}"
     )
     workspace_root.mkdir(parents=True, exist_ok=True)
+    if preserve_workspace:
+        workspace_root = _reserve_run_local_workspace(workspace_root)
     (workspace_root / "logs").mkdir(exist_ok=True)
     (workspace_root / "artifacts").mkdir(exist_ok=True)
     (workspace_root / "outputs").mkdir(exist_ok=True)
@@ -1097,6 +1236,8 @@ def build_run_local_plan(
         workspace_root=workspace_root,
         manifest=manifest,
         execute_profiles=execute_profiles,
+        preserve_authored_stages=use_pnms_profile_rules,
+        stage_runtime_copy=stage_runtime_copy,
     )
     if runtime_plugin_root != plugin_root:
         manifest, workflow_id, _module = _load_plugin_contract(runtime_plugin_root)
@@ -1114,12 +1255,22 @@ def build_run_local_plan(
     python_runtime_envs = _build_run_local_python_runtime_envs(
         manifest, execute_profiles
     )
-    runtime_config = _build_runtime_config(
+    runtime_config = build_runtime_config(
         stages,
         python_runtime_envs=python_runtime_envs,
         include_publish=include_publish,
         output_publication=output_publication,
         publish_role_config=publish_role_config,
+        preserve_legacy_results_queue=not use_pnms_profile_rules,
+        validate_direct_cpu_execute=cpu_only
+        or (use_pnms_profile_rules and "cpu" in device_kinds),
+        validate_scheduler_gpu_pool=use_pnms_profile_rules,
+        gpu_executor=(
+            execute_profiles[0]["executor_class"]
+            if use_pnms_profile_rules and device_kinds == {"gpu"}
+            else None
+        ),
+        use_prefetch=os.environ.get("USE_PREFETCH", "").lower() not in ("false", "0"),
     )
     runtime_config_path = workspace_root / "runtime_config.json"
     runtime_config_path.write_text(
@@ -1127,14 +1278,22 @@ def build_run_local_plan(
     )
 
     example_request = _build_example_request_hint(
-        plugin_root=runtime_plugin_root,
+        plugin_root=plugin_root,
+        runtime_plugin_root=runtime_plugin_root,
         workflow_id=workflow_id,
         port=selected_port,
         workspace_root=workspace_root,
+        admitted_request=admitted_request,
     )
     submit_example_script = workspace_root / "submit_example.sh"
     submit_example_script.write_text(example_request["script"], encoding="utf-8")
     submit_example_script.chmod(0o755)
+
+    plugin_search_path = (
+        runtime_plugin_root / "plugin.yaml"
+        if select_plugin_manifest
+        else runtime_plugin_root.parent
+    )
 
     shared_env = {
         "PYTHONUNBUFFERED": "1",
@@ -1142,9 +1301,11 @@ def build_run_local_plan(
         ENV_RUNTIME_CONFIG: str(runtime_config_path),
         "PORT": str(selected_port),
         "REDIS_URL": redis_url,
+        "REDIS_STREAM_PREFIX": runtime_config["stream_prefix"],
+        "STREAM_PREFIX": runtime_config["stream_prefix"],
         "POD_NAMESPACE": "local",
         "POD_NAME": f"{workflow_id}-run-local",
-        "PLUGIN_DIR": str(runtime_plugin_root.parent),
+        "PLUGIN_DIR": str(plugin_search_path),
         "PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID": workflow_id,
         "ARTIFACT_DIR": str(workspace_root / "artifacts"),
         "DEFAULT_OUTPUT_DIR": str(workspace_root / "outputs"),
@@ -1170,7 +1331,7 @@ def build_run_local_plan(
         },
         {
             "name": "inference_server",
-            "argv": [str(_inference_server_binary_path())],
+            "argv": [str(_run_local_binary_path("inference_server", service_bin_dir))],
             "env": {
                 **shared_env,
                 "RUST_LOG": "info",
@@ -1185,7 +1346,7 @@ def build_run_local_plan(
             {
                 "name": role_name,
                 "argv": [
-                    str(_worker_runtime_binary_path()),
+                    str(_run_local_binary_path("worker-runtime", service_bin_dir)),
                     "--role",
                     role_name,
                     "--config-path",
@@ -1216,7 +1377,6 @@ def build_run_local_plan(
                     "WORKER_RUNTIME_CONFIG": str(runtime_config_path),
                     "WORKER_SCRIPT": str(SCRIPT_DIR / "inference_worker.py"),
                     "WORKERS_PER_GPU": "1",
-                    "STREAM_PREFIX": "",
                 },
             }
         )
@@ -1230,6 +1390,7 @@ def build_run_local_plan(
         execute_profiles,
         pod_namespace=shared_env["POD_NAMESPACE"],
         pod_name=shared_env["POD_NAME"],
+        stream_prefix=runtime_config["stream_prefix"],
     )
 
     return {
@@ -1251,32 +1412,94 @@ def build_run_local_plan(
     }
 
 
+def _run_local_path_is_relative_to(path: Path, root: Path) -> bool:
+    if path.is_relative_to(root):
+        return True
+    # Paths can spell the same directory differently on a case-insensitive volume.
+    for ancestor in (path, *path.parents):
+        with suppress(FileNotFoundError, NotADirectoryError):
+            if ancestor.samefile(root):
+                return True
+    return False
+
+
 def _materialize_run_local_plugin_root(
     plugin_root: Path,
     *,
     workspace_root: Path,
     manifest: dict[str, Any],
     execute_profiles: list[dict[str, Any]],
+    preserve_authored_stages: bool,
+    stage_runtime_copy: Callable[[], Path] | None = None,
 ) -> Path:
-    if not _run_local_needs_cpu_direct_pipeline(manifest, execute_profiles):
+    if not _run_local_needs_cpu_direct_pipeline(
+        manifest,
+        plugin_root / "plugin.yaml",
+        execute_profiles,
+        preserve_authored_stages=preserve_authored_stages,
+    ):
         return plugin_root
 
-    runtime_plugins_root = workspace_root / "plugins"
-    runtime_plugin_root = runtime_plugins_root / plugin_root.name
-    if runtime_plugin_root.resolve() == plugin_root.resolve():
-        runtime_plugins_root = workspace_root / ".run-local" / "plugins"
-        runtime_plugin_root = runtime_plugins_root / plugin_root.name
-    if runtime_plugin_root.exists():
+    copy_source = stage_runtime_copy() if stage_runtime_copy else plugin_root
+    resolved_copy_source = copy_source.resolve()
+    resolved_plugin_root = plugin_root.resolve()
+    source_roots = {resolved_plugin_root, resolved_copy_source}
+    resolved_workspace = workspace_root.resolve()
+    workspace_outside_source = not _run_local_path_is_relative_to(
+        resolved_workspace, resolved_plugin_root
+    )
+    for runtime_parent in (
+        workspace_root / "plugins",
+        workspace_root / ".run-local/plugins",
+    ):
+        runtime_plugin_root = runtime_parent / plugin_root.name
+        # A PNMS runtime copy must never follow an occupied destination.
+        destination = (
+            runtime_parent.resolve() / plugin_root.name
+            if stage_runtime_copy is not None
+            else runtime_plugin_root.resolve()
+        )
+        # An ancestor workspace can use "plugins" for the authored source itself.
+        path_to_check = (
+            destination.parent if stage_runtime_copy is not None else destination
+        )
+        inside_authored_source = workspace_outside_source and (
+            _run_local_path_is_relative_to(path_to_check, resolved_plugin_root)
+        )
+        if destination not in source_roots and not inside_authored_source:
+            break
+    if (
+        destination == resolved_workspace
+        or not destination.is_relative_to(resolved_workspace)
+        or inside_authored_source
+        or any(source.is_relative_to(destination) for source in source_roots)
+        or (
+            stage_runtime_copy is not None
+            and _run_local_path_is_relative_to(destination.parent, resolved_copy_source)
+        )
+    ):
+        raise ValueError(
+            "Local runtime plugin destination must stay inside the workspace and preserve the plugin source"
+        )
+    if stage_runtime_copy is not None:
+        runtime_plugin_root = destination
+    elif runtime_plugin_root.exists():
         shutil.rmtree(runtime_plugin_root)
 
-    shutil.copytree(
-        plugin_root,
-        runtime_plugin_root,
-        ignore=shutil.ignore_patterns(".run-local", "__pycache__", ".pytest_cache"),
-    )
+    ignore = shutil.ignore_patterns(".run-local", "__pycache__", ".pytest_cache")
+    try:
+        shutil.copytree(copy_source, runtime_plugin_root, ignore=ignore)
+    except FileExistsError:
+        if stage_runtime_copy is None:
+            raise
+        runtime_plugin_root = (
+            Path(mkdtemp(prefix="runtime-", dir=runtime_plugin_root.parent))
+            / plugin_root.name
+        )
+        shutil.copytree(copy_source, runtime_plugin_root, ignore=ignore)
     runtime_manifest = copy.deepcopy(manifest)
     runtime_manifest["pipeline"] = {
-        "stages": _direct_run_local_execute_stages(_pipeline_stages(manifest))
+        "stages": direct_execute_stages(_pipeline_stages(manifest))
     }
     (runtime_plugin_root / "plugin.yaml").write_text(
         yaml.safe_dump(runtime_manifest, sort_keys=False),
@@ -1287,51 +1510,32 @@ def _materialize_run_local_plugin_root(
 
 def _run_local_needs_cpu_direct_pipeline(
     manifest: dict[str, Any],
+    manifest_path: Path,
     execute_profiles: list[dict[str, Any]],
+    *,
+    preserve_authored_stages: bool,
 ) -> bool:
     if not execute_profiles or any(
         str(profile.get("device_kind") or "").strip().lower() != "cpu"
         for profile in execute_profiles
     ):
         return False
-    if not _manifest_uses_compact_pipeline_profile(manifest):
-        return False
-    pipeline = manifest.get("pipeline", {})
+    profile = str(manifest["pipeline"].get("profile") or "").strip()
     # Batch and ensemble plugins rely on the scheduler for batching and fanout.
-    if str(pipeline.get("profile") or "").strip() in {"batch", "ensemble"}:
+    if not profile or profile in {"batch", "ensemble"}:
         return False
+    if preserve_authored_stages:
+        # Manifest expansion also populates stages for compact profiles.
+        authored = yaml.load(
+            manifest_path.read_text(encoding="utf-8"), Loader=PluginManifestLoader
+        )
+        if "stages" in authored["pipeline"]:
+            return False
     return any(
         str(stage.get("phase") or "").strip() == "schedule"
         and str(stage.get("handler") or "").strip() == "schedule"
         for stage in _pipeline_stages(manifest)
     )
-
-
-def _manifest_uses_compact_pipeline_profile(manifest: dict[str, Any]) -> bool:
-    pipeline = manifest.get("pipeline", {})
-    if not isinstance(pipeline, dict):
-        return False
-    return bool(str(pipeline.get("profile") or "").strip())
-
-
-def _direct_run_local_execute_stages(
-    stages: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    direct_stages = [
-        copy.deepcopy(stage)
-        for stage in stages
-        if not (
-            str(stage.get("phase") or "").strip() == "schedule"
-            and str(stage.get("handler") or "").strip() == "schedule"
-        )
-    ]
-    for index, stage in enumerate(direct_stages):
-        stage["next"] = (
-            str(direct_stages[index + 1]["id"])
-            if index + 1 < len(direct_stages)
-            else None
-        )
-    return direct_stages
 
 
 def _build_run_local_python_runtime_envs(
@@ -1395,6 +1599,7 @@ def _run_local_execute_registration_streams(
     *,
     pod_namespace: str,
     pod_name: str,
+    stream_prefix: str,
 ) -> list[str]:
     streams: list[str] = []
     for execute_profile in execute_profiles:
@@ -1407,6 +1612,7 @@ def _run_local_execute_registration_streams(
             stream = f"execute.{executor_class}"
         else:
             stream = f"execute.{executor_class}:gpu:{pod_namespace}:{pod_name}:0"
+        stream = stream_prefix + stream
         if stream not in streams:
             streams.append(stream)
     return streams
@@ -1436,9 +1642,11 @@ def plan_to_json(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def write_run_local_workspace(plan: dict[str, Any]) -> None:
+def write_run_local_workspace(
+    plan: dict[str, Any], *, preserve_workspace: bool = False
+) -> None:
     readme_path = Path(plan["workspace"]) / "README.md"
-    readme_path.write_text(
+    content = (
         "\n".join(
             [
                 f"# Local run: {plan['workflow_id']}",
@@ -1456,12 +1664,21 @@ def write_run_local_workspace(plan: dict[str, Any]) -> None:
                 "",
             ]
         )
-        + "\n",
-        encoding="utf-8",
+        + "\n"
     )
+    if preserve_workspace:
+        with (
+            suppress(FileExistsError),
+            readme_path.open("x", encoding="utf-8") as readme,
+        ):
+            readme.write(content)
+    else:
+        readme_path.write_text(content, encoding="utf-8")
 
 
-def ensure_run_local_prerequisites(*, skip_build: bool) -> None:
+def ensure_run_local_prerequisites(
+    *, skip_build: bool, service_bin_dir: Path | None = None
+) -> None:
     missing: list[str] = []
     if shutil.which("redis-server") is None:
         missing.append("redis-server")
@@ -1482,11 +1699,11 @@ def ensure_run_local_prerequisites(*, skip_build: bool) -> None:
         )
 
     if skip_build:
-        missing_binaries: list[str] = []
-        if not _inference_server_binary_path().is_file():
-            missing_binaries.append(str(_inference_server_binary_path()))
-        if not _worker_runtime_binary_path().is_file():
-            missing_binaries.append(str(_worker_runtime_binary_path()))
+        binaries = [
+            _run_local_binary_path(name, service_bin_dir)
+            for name in ("inference_server", "worker-runtime")
+        ]
+        missing_binaries = [str(path) for path in binaries if not path.is_file()]
         if missing_binaries:
             raise ValueError(
                 "Missing built binaries for --skip-build: "
@@ -1496,7 +1713,16 @@ def ensure_run_local_prerequisites(*, skip_build: bool) -> None:
 
 def build_run_local_binaries() -> None:
     proc = subprocess.run(
-        ["cargo", "build", "-p", "inference_server", "-p", "worker-runtime"],
+        [
+            "cargo",
+            "build",
+            "--target-dir",
+            str(_run_local_target_dir()),
+            "-p",
+            "inference_server",
+            "-p",
+            "worker-runtime",
+        ],
         cwd=REPO_ROOT,
         text=True,
         check=False,
@@ -1601,6 +1827,13 @@ def bootstrap_python(*, dry_run: bool) -> dict[str, Any]:
     }
 
 
+def _check_local_processes(processes: list[tuple[str, subprocess.Popen[str]]]) -> None:
+    for name, proc in processes:
+        code = proc.poll()
+        if code is not None:
+            raise RuntimeError(f"Process '{name}' exited unexpectedly with code {code}")
+
+
 def run_local_stack(plan: dict[str, Any]) -> None:
     processes: list[tuple[str, subprocess.Popen[str]]] = []
     try:
@@ -1635,6 +1868,7 @@ def run_local_stack(plan: dict[str, Any]) -> None:
             )
         time.sleep(1.2)
 
+        _check_local_processes(processes)
         print(f"Local stack ready for workflow '{plan['workflow_id']}'.")
         print(f"Workspace: {plan['workspace']}")
         print(f"Server: {plan['server_url']}")
@@ -1642,13 +1876,8 @@ def run_local_stack(plan: dict[str, Any]) -> None:
         print("Press Ctrl-C to stop.")
 
         while True:
-            for name, proc in processes:
-                code = proc.poll()
-                if code is not None:
-                    raise RuntimeError(
-                        f"Process '{name}' exited unexpectedly with code {code}"
-                    )
             time.sleep(1)
+            _check_local_processes(processes)
     except KeyboardInterrupt:
         print("\nShutting down local stack...")
     finally:
@@ -1826,126 +2055,6 @@ def _probe_python_module_contract(
     return result
 
 
-def _build_runtime_config(
-    stages: list[dict[str, Any]],
-    *,
-    python_runtime_envs: dict[str, Any] | None = None,
-    include_publish: bool = False,
-    output_publication: dict[str, Any] | None = None,
-    publish_role_config: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    streams: list[str] = []
-    roles: dict[str, Any] = {}
-
-    def add_stream(name: str) -> None:
-        if name not in streams:
-            streams.append(name)
-
-    for stage in stages:
-        phase = str(stage.get("phase") or "").strip()
-        handler = str(stage.get("handler") or "").strip()
-        queue = str(stage.get("queue") or "").strip()
-        if not queue:
-            raise ValueError(f"Pipeline stage is missing queue: {stage}")
-
-        if phase == "prepare" and handler == "plugin_phase":
-            add_stream(queue)
-            roles["prepare"] = {
-                "inputs": [_input_stream_spec(queue)],
-                "outputs": [],
-            }
-        elif phase == "prefetch" and handler == "prefetch":
-            add_stream(queue)
-            roles["prefetch"] = {
-                "inputs": [_input_stream_spec(queue)],
-                "outputs": [],
-            }
-        elif phase == "schedule" and handler == "schedule":
-            add_stream(queue)
-            add_stream("release")
-            roles["scheduler"] = {
-                "inputs": [
-                    _input_stream_spec(queue),
-                    _input_stream_spec("release", poll_interval_ms=250, block_ms=500),
-                ],
-                "outputs": [],
-                "config": {
-                    # Local single-plugin run should schedule against the full advertised
-                    # worker capacity instead of production safety headroom.
-                    "memory_utilization_percent": 100,
-                    # Keep local discovery responsive so users can submit example
-                    # runs immediately after the local stack reports ready.
-                    "gpu_discovery_interval_secs": 1,
-                    "batching_enabled": True,
-                    "max_batch_size": 4,
-                    "max_batch_wait_ms": 200,
-                },
-            }
-            # The scheduler expands fanout parents; collect gathers their children.
-            add_stream("collect")
-            roles["collect"] = {
-                "inputs": [_input_stream_spec("collect")],
-                "outputs": [],
-            }
-        elif phase == "postprocess" and handler == "plugin_phase":
-            add_stream(queue)
-            roles["postprocess"] = {
-                "inputs": [_input_stream_spec(queue)],
-                "outputs": [],
-            }
-        elif phase == "results" and handler == "persist_results":
-            add_stream(queue)
-            roles["results"] = {
-                "inputs": [_input_stream_spec(queue, max_dequeue_items=8)],
-                "outputs": [],
-            }
-
-    manifest_declares_publish = any(
-        str(stage.get("phase") or "").strip() == "publish" for stage in stages
-    )
-    if include_publish or manifest_declares_publish:
-        publish_queue = "publish"
-        for stage in stages:
-            if str(stage.get("phase") or "").strip() == "publish":
-                publish_queue = str(stage.get("queue") or "").strip()
-                break
-        try:
-            results_index = streams.index("results")
-        except ValueError:
-            results_index = len(streams)
-        if publish_queue not in streams:
-            streams.insert(results_index, publish_queue)
-        roles["publish"] = {
-            "inputs": [_input_stream_spec(publish_queue)],
-            "outputs": [],
-        }
-        if publish_role_config is not None:
-            roles["publish"]["config"] = copy.deepcopy(publish_role_config)
-
-    if "results" not in roles:
-        if not (include_publish or manifest_declares_publish):
-            raise ValueError(
-                "Plugin pipeline must include a results stage for local runs"
-            )
-        add_stream("results")
-        roles["results"] = {
-            "inputs": [_input_stream_spec("results", max_dequeue_items=8)],
-            "outputs": [],
-        }
-
-    config = {
-        "stream_prefix": "",
-        "max_retries": 5,
-        "shared_dlq_stream": "dlq",
-        "python_runtime_envs": python_runtime_envs or {},
-        "streams": streams,
-        "roles": roles,
-    }
-    if output_publication is not None:
-        config["output_publication"] = output_publication
-    return config
-
-
 def _runtime_roles_for_pipeline(
     stages: list[dict[str, Any]], *, include_publish: bool = False
 ) -> list[str]:
@@ -2000,50 +2109,77 @@ def _runtime_roles_for_pipeline(
     return roles
 
 
-def _input_stream_spec(
-    stream: str,
-    *,
-    max_dequeue_items: int = 4,
-    poll_interval_ms: int = 100,
-    block_ms: int = 1000,
-    reclaim_idle_ms: int = 60_000,
-) -> dict[str, Any]:
-    return {
-        "stream": stream,
-        "max_dequeue_items": max_dequeue_items,
-        "poll_interval_ms": poll_interval_ms,
-        "block_ms": block_ms,
-        "reclaim_idle_ms": reclaim_idle_ms,
-    }
+def _quote_curl_form_value(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _multipart_disposition_parameter(name: str, value: str) -> str:
+    # Multer preserves literal backslashes and unescapes only double quotes.
+    # A trailing backslash would consume the closing quote.
+    if value.endswith("\\"):
+        if re.search(r'[\s;"]', value):
+            raise ValueError(
+                f"Multipart example Content-Disposition {name} ending in a backslash "
+                "cannot include whitespace, semicolons, or double quotes"
+            )
+        return f"{name}={value}"
+    escaped = value.replace('"', '\\"')
+    return f'{name}="{escaped}"'
+
+
+def _curl_form_header(name: str, value: str) -> str:
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError(f"Invalid {name} header for multipart example")
+    return f";headers={_quote_curl_form_value(f'{name}: {value}')}"
 
 
 def _build_example_request_hint(
     *,
     plugin_root: Path,
+    runtime_plugin_root: Path,
     workflow_id: str,
     port: int,
     workspace_root: Path,
+    admitted_request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    manifest = load_plugin_manifest(plugin_root / "plugin.yaml")
-    content_type = _default_content_type(manifest)
+    if admitted_request is None:
+        manifest = load_plugin_manifest(runtime_plugin_root / "plugin.yaml")
+        content_type = _default_content_type(manifest)
+    else:
+        content_type = admitted_request["request"]["content_type"]
     server_url = f"http://127.0.0.1:{port}"
 
     if content_type == "application/json":
-        request_body, existing_path = _load_or_generate_json_example_request(
-            plugin_root,
-            manifest,
-            workflow_id=workflow_id,
-        )
-        fixture_path = existing_path or (workspace_root / "generated_request.json")
-        if existing_path is None:
-            fixture_path.write_text(
-                json.dumps(request_body, indent=2) + "\n",
-                encoding="utf-8",
+        generated_json = None
+        if admitted_request is None:
+            request_body, fixture_path = _load_or_generate_json_example_request(
+                runtime_plugin_root,
+                manifest,
+                workflow_id=workflow_id,
             )
-        command = (
-            f"curl -X POST {server_url}/v1/infer/{workflow_id}/run "
-            f"-H 'Content-Type: application/json' "
-            f"--data-binary @{fixture_path}"
+            if fixture_path is None:
+                generated_json = json.dumps(request_body, indent=2) + "\n"
+        else:
+            generated_json = admitted_request.get("generated_example_json")
+            fixture_path = (
+                None
+                if generated_json is not None
+                else _request_fixture_path(runtime_plugin_root, content_type)
+            )
+        if generated_json is not None:
+            fixture_path = workspace_root / "generated_request.json"
+            fixture_path.write_text(generated_json, encoding="utf-8")
+        command = shlex.join(
+            [
+                "curl",
+                "-X",
+                "POST",
+                f"{server_url}/v1/infer/{workflow_id}/run",
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                f"@{fixture_path}",
+            ]
         )
         script = "\n".join(
             [
@@ -2060,26 +2196,83 @@ def _build_example_request_hint(
             "script": script,
         }
 
-    fixture_path = _request_fixture_path(plugin_root, content_type)
-    fixture = read_json_file(fixture_path)
-    if not isinstance(fixture, dict):
-        raise ValueError(f"Example request file must be a JSON object: {fixture_path}")
+    fixture_path = _request_fixture_path(runtime_plugin_root, content_type)
+    files: list[tuple[str, Path, str | None]] = []
+    if admitted_request is None:
+        fixture = read_json_file(fixture_path)
+        if not isinstance(fixture, dict):
+            raise ValueError(
+                f"Example request file must be a JSON object: {fixture_path}"
+            )
+        form_fields = fixture.get("form_fields", {})
+        for field_name, relative_path in fixture.get("files", {}).items():
+            files.append(
+                (field_name, (runtime_plugin_root / relative_path).resolve(), None)
+            )
+    else:
+        request = admitted_request["request"]
+        form_fields = request["raw_fields"]
+        source_root = plugin_root.resolve()
+        runtime_root = runtime_plugin_root.resolve()
+        for artifact in request["input_artifacts"]:
+            path = Path(artifact["storage_path"])
+            if runtime_root != source_root and path.is_relative_to(source_root):
+                staged_path = runtime_root / path.relative_to(source_root)
+                if staged_path.is_file():
+                    path = staged_path
+            files.append((artifact["field_name"], path, artifact["media_type"]))
 
-    form_fields = fixture.get("form_fields", {})
-    files = fixture.get("files", {})
     args = [
         "curl",
         "-X",
         "POST",
         f"{server_url}/v1/infer/{workflow_id}/run",
     ]
-    shell_parts = [*args]
     for key, value in form_fields.items():
-        shell_parts.append(f"-F {key}={value}")
-    for field_name, relative_path in files.items():
-        absolute_path = (plugin_root / relative_path).resolve()
-        shell_parts.append(f"-F {field_name}=@{absolute_path}")
-    command = " ".join(shell_parts)
+        encoded_value = (
+            str(value)
+            if admitted_request is None
+            else json.dumps(value, allow_nan=False)
+        )
+        if admitted_request is None or re.fullmatch(r"[\w.-]+", key):
+            args.extend(("--form-string", f"{key}={encoded_value}"))
+        else:
+            # curl splits NAME=VALUE at the first '='. Set the wire name in
+            # Content-Disposition when it needs quoting.
+            disposition = f"form-data; {_multipart_disposition_parameter('name', key)}"
+            header = _curl_form_header("Content-Disposition", disposition)
+            args.extend(
+                ("-F", f"field={_quote_curl_form_value(encoded_value)}{header}")
+            )
+    for field_name, path, media_type in files:
+        upload = _quote_curl_form_value(str(path))
+        if media_type is None:
+            part = f"{field_name}=@{upload}"
+        else:
+            disposition = (
+                f"form-data; {_multipart_disposition_parameter('name', field_name)}"
+                f"; {_multipart_disposition_parameter('filename', path.name)}"
+            )
+            part = (
+                f"file=@{upload}"
+                f"{_curl_form_header('Content-Disposition', disposition)}"
+                f"{_curl_form_header('Content-Type', media_type)}"
+            )
+        args.extend(("-F", part))
+    if admitted_request is not None and not (form_fields or files):
+        boundary = "pnms-empty-example"
+        args.extend(
+            (
+                "-H",
+                f"Content-Type: {content_type}; boundary={boundary}",
+                "--data-binary",
+                "@-",
+            )
+        )
+        print_body = shlex.join(["printf", r"%s\r\n", f"--{boundary}--"])
+        command = f"{print_body} | {shlex.join(args)}"
+    else:
+        command = shlex.join(args)
     script = "\n".join(["#!/usr/bin/env bash", "set -euo pipefail", command, ""])
     return {
         "command": command,
@@ -2101,20 +2294,35 @@ def _pipeline_stages(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return normalized
 
 
-def _inference_server_binary_path() -> Path:
-    return REPO_ROOT / "target" / "debug" / "inference_server"
+def _run_local_target_dir() -> Path:
+    # Cargo builds from the repository, including when pnms runs from an application.
+    return (REPO_ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")).resolve()
 
 
-def _worker_runtime_binary_path() -> Path:
-    return REPO_ROOT / "target" / "debug" / "worker-runtime"
+def _run_local_binary_path(name: str, service_bin_dir: Path | None = None) -> Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    directory = service_bin_dir or _run_local_target_dir() / "debug"
+    path = directory / (name + suffix)
+    if (
+        service_bin_dir is not None
+        and name == "inference_server"
+        and not (path.is_file() and os.access(path, os.X_OK))
+    ):
+        alias = directory / f"inference-server{suffix}"
+        if alias.is_file() and os.access(alias, os.X_OK):
+            return alias
+    return path
 
 
-def _load_plugin_contract(plugin_root: Path) -> tuple[dict[str, Any], str, Any]:
+def _load_plugin_contract(
+    plugin_root: Path, *, manifest: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], str, Any]:
     manifest_path = plugin_root / "plugin.yaml"
     if not manifest_path.is_file():
         raise ValueError(f"Plugin manifest not found: {manifest_path}")
 
-    manifest = load_plugin_manifest(manifest_path)
+    if manifest is None:
+        manifest = load_plugin_manifest(manifest_path)
     workflow_id = _manifest_id(manifest)
     runtime = manifest.get("runtime", {})
     entrypoint_name = runtime.get("entrypoint")
@@ -2136,12 +2344,22 @@ def _load_plugin_contract(plugin_root: Path) -> tuple[dict[str, Any], str, Any]:
 def _derive_run_local_execute_worker_profiles(
     plugin_root: Path,
     manifest: dict[str, Any],
+    *,
+    admitted_request: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    probe_payloads = _build_run_local_profile_probe_payloads(plugin_root, manifest)
+    probe_payloads = _build_run_local_profile_probe_payloads(
+        plugin_root, manifest, admitted_request=admitted_request
+    )
     base_profile = probe_payloads[0].get("resource_profile")
-    if not isinstance(base_profile, dict):
-        fallback_profile = _run_local_scheduler_profile_fallback(
-            manifest, probe_payloads[0]
+    use_pnms_profile_rules = admitted_request is not None
+    has_prepare = "prepare" in plugin_phases_from_manifest(manifest)
+    if not isinstance(base_profile, dict) and not (
+        use_pnms_profile_rules and has_prepare
+    ):
+        fallback_profile = _run_local_execute_profile_fallback(
+            manifest,
+            probe_payloads[0],
+            allow_declared_cpu=use_pnms_profile_rules and base_profile is None,
         )
         if fallback_profile is None:
             raise ValueError(
@@ -2149,10 +2367,13 @@ def _derive_run_local_execute_worker_profiles(
             )
         return [fallback_profile]
 
-    plugin_phases = plugin_phases_from_manifest(manifest)
-    if "prepare" not in plugin_phases:
+    if not has_prepare:
         return _merge_run_local_execute_worker_profiles(
-            [_normalize_run_local_execute_worker_profile(base_profile)]
+            [
+                _normalize_run_local_execute_worker_profile(
+                    base_profile, infer_device_kind=use_pnms_profile_rules
+                )
+            ]
         )
 
     _, workflow_id, module = _load_plugin_contract(plugin_root)
@@ -2161,17 +2382,52 @@ def _derive_run_local_execute_worker_profiles(
     for index, payload in enumerate(probe_payloads):
         try:
             result = _invoke_dev_hook("prepare", hook, payload)
-            _merge_prepare_output(payload, result)
+            _merge_prepare_output(
+                payload, result, omit_null_updates=use_pnms_profile_rules
+            )
             profile = payload.get("resource_profile")
+            if use_pnms_profile_rules and profile is None:
+                profile = _run_local_execute_profile_fallback(
+                    manifest, payload, allow_declared_cpu=True
+                )
             if not isinstance(profile, dict):
                 raise ValueError(
                     f"Plugin workflow '{workflow_id}' prepare() did not produce a valid resource_profile"
                 )
-            profiles.append(_normalize_run_local_execute_worker_profile(profile))
+            profiles.append(
+                _normalize_run_local_execute_worker_profile(
+                    profile, infer_device_kind=use_pnms_profile_rules
+                )
+            )
         except Exception:
             if index == 0:
                 raise
     return _merge_run_local_execute_worker_profiles(profiles)
+
+
+def _run_local_execute_profile_fallback(
+    manifest: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    allow_declared_cpu: bool,
+) -> dict[str, Any] | None:
+    profile = _run_local_scheduler_profile_fallback(manifest, payload)
+    if profile is not None or not allow_declared_cpu:
+        return profile
+
+    # HTTP leaves the request profile unset without memory_mb. A declared CPU
+    # executor still needs a local worker for its direct execute queue.
+    defaults = (manifest.get("resources") or {}).get("defaults") or {}
+    device_kind = str(defaults.get("device_kind") or "").strip().lower()
+    gpus_required = defaults.get("gpus_required")
+    if device_kind not in ("", "cpu") or gpus_required not in (None, 0):
+        return None
+    if not device_kind and gpus_required is None:
+        return None
+    return {
+        "executor_class": manifest["runtime"]["executor_class"],
+        "device_kind": "cpu",
+    }
 
 
 def _run_local_scheduler_profile_fallback(
@@ -2308,10 +2564,16 @@ def _parse_profile_memory_mib(raw: str) -> int | None:
 
 
 def _build_run_local_profile_probe_payloads(
-    plugin_root: Path, manifest: dict[str, Any]
+    plugin_root: Path,
+    manifest: dict[str, Any],
+    *,
+    admitted_request: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     payload = build_example_payload(
-        plugin_root, manifest, run_id="run-local-profile-probe"
+        plugin_root,
+        manifest,
+        run_id="run-local-profile-probe",
+        admitted_request=admitted_request,
     )
     payloads = [payload]
     request = payload.get("request")
@@ -2337,7 +2599,7 @@ def _build_run_local_profile_probe_payloads(
 
 
 def _normalize_run_local_execute_worker_profile(
-    profile: dict[str, Any],
+    profile: dict[str, Any], *, infer_device_kind: bool = False
 ) -> dict[str, Any]:
     tags_raw = profile.get("tags", [])
     if isinstance(tags_raw, (list, tuple)):
@@ -2347,9 +2609,13 @@ def _normalize_run_local_execute_worker_profile(
     else:
         tags = []
 
+    device_kind = profile.get("device_kind")
+    gpus_required = profile.get("gpus_required")
+    if infer_device_kind and not device_kind and gpus_required is not None:
+        device_kind = "gpu" if gpus_required else "cpu"
     return {
         "executor_class": str(profile.get("executor_class") or ""),
-        "device_kind": str(profile.get("device_kind") or "gpu"),
+        "device_kind": str(device_kind or "gpu"),
         "memory_mb": int(profile.get("memory_mb") or 4096),
         "tags": tags,
     }
@@ -2399,6 +2665,7 @@ def _load_schema_documents(
     *,
     workflow_id: str | None = None,
     module: Any | None = None,
+    allow_boolean_request_schemas: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     # Result schema is optional for Python plugins unless explicitly declared or
     # derived from an output model.
@@ -2424,6 +2691,7 @@ def _load_schema_documents(
             plugin_root,
             str(ingress["json_schema"]),
             "JSON request schema",
+            allow_boolean=allow_boolean_request_schemas,
         )
     elif ingress.get("json_schema_inline") is not None:
         request_schemas["application/json"] = _normalize_inline_schema(
@@ -2435,6 +2703,7 @@ def _load_schema_documents(
             plugin_root,
             str(ingress["form_schema"]),
             "multipart request schema",
+            allow_boolean=allow_boolean_request_schemas,
         )
     elif ingress.get("form_schema_inline") is not None:
         request_schemas["multipart/form-data"] = _normalize_inline_schema(
@@ -2442,56 +2711,52 @@ def _load_schema_documents(
             "ingress.form_schema_inline",
         )
 
-    derived_request_schema = None
-    derived_result_schema = None
-    derived_form_schema = None
+    missing_request_schemas = (
+        set(ingress.get("content_types", [])) - request_schemas.keys()
+    )
+    result_schema_path = outputs.get("result_schema")
+    result_schema_inline = outputs.get("result_schema_inline")
     if manifest.get("runtime", {}).get("kind") == "cpp":
-        if any(
-            content_type not in request_schemas
-            for content_type in ingress.get("content_types", [])
-        ):
+        if missing_request_schemas:
             raise ValueError(
                 "cpp runtime requires explicit request schemas for every ingress content type"
             )
-        if (
-            not outputs.get("result_schema")
-            and outputs.get("result_schema_inline") is None
-        ):
+        if not result_schema_path and result_schema_inline is None:
             raise ValueError("cpp runtime requires an explicit result schema")
-    if not request_schemas or (
-        outputs.get("result_schema") is None
-        and outputs.get("result_schema_inline") is None
-    ):
+    derived_result_schema = None
+    derive_result_schema = result_schema_path is None and result_schema_inline is None
+    missing_request_schemas.intersection_update(
+        ("application/json", "multipart/form-data")
+    )
+    if missing_request_schemas or derive_result_schema:
         derived_request_schema, derived_result_schema, derived_form_schema = (
             _derive_workflow_model_schemas(
                 plugin_root,
                 manifest,
                 workflow_id=workflow_id,
                 module=module,
+                missing_request_schemas=missing_request_schemas,
+                derive_result_schema=derive_result_schema,
             )
         )
+        if derived_request_schema is not None:
+            request_schemas["application/json"] = derived_request_schema
+        if derived_form_schema is not None:
+            request_schemas["multipart/form-data"] = derived_form_schema
 
-    if "application/json" not in request_schemas and derived_request_schema is not None:
-        request_schemas["application/json"] = derived_request_schema
-    if "multipart/form-data" not in request_schemas and derived_form_schema is not None:
-        request_schemas["multipart/form-data"] = derived_form_schema
-
-    result_schema_path = outputs.get("result_schema")
     if result_schema_path:
         result_schema = _read_schema_document(
             plugin_root,
             str(result_schema_path),
             "result schema",
         )
-    elif outputs.get("result_schema_inline") is not None:
+    elif result_schema_inline is not None:
         result_schema = _normalize_inline_schema(
-            outputs["result_schema_inline"],
+            result_schema_inline,
             "outputs.result_schema_inline",
         )
-    elif derived_result_schema is not None:
-        result_schema = derived_result_schema
     else:
-        result_schema = None
+        result_schema = derived_result_schema
     return request_schemas, result_schema
 
 
@@ -2501,6 +2766,8 @@ def _derive_workflow_model_schemas(
     *,
     workflow_id: str | None,
     module: Any | None,
+    missing_request_schemas: set[str],
+    derive_result_schema: bool,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     runtime = manifest.get("runtime", {})
     if str(runtime.get("kind") or "").strip() != "python":
@@ -2520,23 +2787,28 @@ def _derive_workflow_model_schemas(
 
     workflow = get_workflow_schema_source(module, workflow_id)
     return (
-        workflow_request_schema(workflow),
-        workflow_result_schema(workflow),
-        workflow_form_schema(workflow),
+        workflow_request_schema(workflow)
+        if "application/json" in missing_request_schemas
+        else None,
+        workflow_result_schema(workflow) if derive_result_schema else None,
+        workflow_form_schema(workflow)
+        if "multipart/form-data" in missing_request_schemas
+        else None,
     )
 
 
 def _read_schema_document(
-    plugin_root: Path, relative_path: str, label: str
-) -> dict[str, Any]:
+    plugin_root: Path, relative_path: str, label: str, *, allow_boolean: bool = False
+) -> dict[str, Any] | bool:
     path = plugin_root / relative_path
     if not path.is_file():
         raise ValueError(f"Referenced {label} not found: {path}")
 
     document = read_json_file(path)
-    if not isinstance(document, dict):
-        raise ValueError(f"{label.capitalize()} must be a JSON object: {path}")
-    return document
+    if isinstance(document, dict) or (allow_boolean and isinstance(document, bool)):
+        return document
+    expected = "a JSON object or boolean" if allow_boolean else "a JSON object"
+    raise ValueError(f"{label.capitalize()} must be {expected}: {path}")
 
 
 def _normalize_inline_schema(document: Any, label: str) -> dict[str, Any]:
@@ -2883,7 +3155,9 @@ def _artifact_from_fixture(
     }
 
 
-def _merge_prepare_output(payload: dict[str, Any], result: dict[str, Any]) -> None:
+def _merge_prepare_output(
+    payload: dict[str, Any], result: dict[str, Any], *, omit_null_updates: bool = False
+) -> None:
     for key in (
         "operation",
         "parameters",
@@ -2895,7 +3169,7 @@ def _merge_prepare_output(payload: dict[str, Any], result: dict[str, Any]) -> No
         "fanout_items",
         "next_stage_id",
     ):
-        if key in result:
+        if key in result and (not omit_null_updates or result[key] is not None):
             payload[key] = result[key]
 
 
@@ -2931,10 +3205,12 @@ def _invoke_postprocess_hook(hook: Any, payload: dict[str, Any]) -> dict[str, An
     return _merge_legacy_result_metadata(serialized, prior_result)
 
 
-def _invoke_execute_hook(hook: Any, payload: dict[str, Any]) -> dict[str, Any]:
+def _invoke_execute_hook(
+    hook: Any, payload: dict[str, Any], *, allow_none: bool = True
+) -> dict[str, Any]:
     ctx = build_context(payload)
     result = hook(ctx)
-    if result is None:
+    if allow_none and result is None:
         result = {}
     if not isinstance(result, dict):
         raise TypeError(
@@ -2953,7 +3229,9 @@ def _normalize_legacy_example_result(
         normalized["artifacts"] = _legacy_artifacts_from_context(ctx)
 
     if normalized.get("output_path") is None:
-        normalized["output_path"] = _primary_registered_output_path(ctx)
+        normalized["output_path"] = primary_artifact_path(
+            normalized.get("artifacts")
+        ) or _primary_registered_output_path(ctx)
 
     normalized.setdefault("status", "succeeded")
     normalized.setdefault("artifacts", [])
@@ -3006,7 +3284,7 @@ def _merge_legacy_result_metadata(
     if not isinstance(prior_result, dict):
         return merged
 
-    for key in ("output_path", "artifacts", "execution_time_seconds"):
+    for key in ("output_path", "output_archive", "artifacts", "execution_time_seconds"):
         if key not in merged and key in prior_result:
             merged[key] = prior_result[key]
     return merged
@@ -3246,8 +3524,13 @@ WORKFLOW = ScaffoldWorkflow
 
 def _json_explicit_workflow_template(pipeline_profile: str) -> str:
     prepare_extras = ""
-    output_model = ""
-    output_model_assignment = ""
+    output_model = """
+
+@dataclass
+class ScaffoldOutput:
+    value: int
+    doubled: int
+"""
     extra_result_fields = ""
     extra_postprocess = ""
     extra_batch_hook = ""
@@ -3270,15 +3553,7 @@ def _json_explicit_workflow_template(pipeline_profile: str) -> str:
     if pipeline_profile in {"default", "prefetch"}:
         prepare_extras = "\n            prefetch_plan=[],"
     elif pipeline_profile == "postprocess":
-        output_model = """
-
-@dataclass
-class ScaffoldOutput:
-    value: int
-    doubled: int
-    postprocessed: bool = False
-"""
-        output_model_assignment = "\n    output_model = ScaffoldOutput"
+        output_model += "    postprocessed: bool = False\n"
         extra_postprocess = """
 
     # Optional finalization hook.
@@ -3326,6 +3601,7 @@ class ScaffoldOutput:
 """
         main_hook = ""
     elif pipeline_profile == "ensemble":
+        output_model += "    item_index: int | None = None\n"
         prepare_extras = """
             fanout_profile={
                 "item_count": 2,
@@ -3366,7 +3642,8 @@ class ScaffoldInput:
 %s
 
 class ScaffoldWorkflow(PluginWorkflow):
-    input_model = ScaffoldInput%s
+    input_model = ScaffoldInput
+    output_model = ScaffoldOutput
 
     # Prepare hook. Normalize inputs and declare framework-managed work.
     def prepare(self, request, ctx) -> PrepareResult:
@@ -3384,7 +3661,6 @@ WORKFLOW = ScaffoldWorkflow
 """ % (
         sdk_imports,
         output_model,
-        output_model_assignment,
         prepare_extras,
         main_hook % extra_result_fields if main_hook else "",
         extra_batch_hook,
@@ -3460,7 +3736,7 @@ def _readme_template(
         model_note = "Request and result schemas are generated from the input/output models in `workflow.py`.\n\n"
     elif content_type == "application/json":
         model_note = (
-            "Request schema is generated from the input model in `workflow.py`. "
+            "The request schema is in `plugin.yaml` and the result schema comes from the output model in `workflow.py`. "
             "Non-simple pipeline scaffolds use explicit `prepare()` / `run()` hooks so you can control resources and artifacts.\n\n"
         )
     else:

@@ -73,6 +73,45 @@ int main() {
           "resident executor reloaded package per request");
     check(Json::parse(host.self_test()) == startup, "startup report was not retained");
     std::ofstream(root / "package/model.json") << manifest.dump();
+
+    auto dotted_manifest = manifest;
+    dotted_manifest["inputs"][0]["name"] = "encoder.input";
+    dotted_manifest["inputs"].push_back({{"name","encoder.mask"},{"dtype","float32"},{"shape",{4}}});
+    dotted_manifest["outputs"][0]["name"] = "decoder.output";
+    dotted_manifest["outputs"].push_back({{"name","decoder.other"},{"dtype","float32"},{"shape",{4}}});
+    std::ofstream(root / "package/model.json") << dotted_manifest.dump();
+    auto dotted_config = config;
+    auto& dotted_fixture = dotted_config["models"]["primary"]["self_test"];
+    dotted_fixture["inputs"] = {{"encoder.input",values},{"encoder.mask",values}};
+    dotted_fixture["expected_outputs"] = {{"decoder.output",values},{"decoder.other",values}};
+    auto& dotted_mapping = dotted_config["tensor_adapter"];
+    dotted_mapping["inputs"] = {
+      {"encoder.input",{{"request_field","encoder.input"},{"codec","json-array-fp32"}}},
+      {"encoder.mask",{{"request_field","encoder.mask"},{"codec","json-array-fp32"}}}};
+    dotted_mapping["outputs"] = {
+      {"decoder.output",{{"response_field","decoder.output"},{"codec","json-array-fp32"}}},
+      {"decoder.other",{{"response_field","decoder.other"},{"codec","json-array-fp32"}}}};
+    WorkflowHost two_inputs(dotted_config.dump());
+    auto duplicate_field = dotted_config;
+    duplicate_field["tensor_adapter"]["inputs"]["encoder.mask"]["request_field"] = "encoder.input";
+    rejects([&] { WorkflowHost ignored(duplicate_field.dump()); }, "mapping fields must be unique");
+
+    // The mock backend can execute one input and multiple identity outputs.
+    dotted_manifest["inputs"].erase(1);
+    std::ofstream(root / "package/model.json") << dotted_manifest.dump();
+    dotted_fixture["inputs"].erase("encoder.mask");
+    dotted_mapping["inputs"].erase("encoder.mask");
+    auto dotted_raw_output = dotted_config;
+    dotted_raw_output["tensor_adapter"]["outputs"]["decoder.output"]["codec"] = "raw-fp32-le";
+    rejects([&] { WorkflowHost ignored(dotted_raw_output.dump()); }, "raw output tensor name must be a safe identifier");
+    WorkflowHost dotted(dotted_config.dump());
+    dotted.self_test();
+    auto dotted_request = request;
+    dotted_request["parameters"] = {{"encoder.input",values}};
+    check(Json::parse(dotted.run(dotted_request.dump())).at("payload") == dotted_fixture.at("expected_outputs"),
+          "dotted tensor fields must round-trip as literal JSON keys");
+    std::ofstream(root / "package/model.json") << manifest.dump();
+
     rejects([&] { host.run(request.dump(), [] { return true; }); }, "cancelled");
     request["parameters"]["values"] = {1.0};
     rejects([&] { host.run(request.dump()); }, "element count");

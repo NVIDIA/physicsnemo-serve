@@ -18,7 +18,7 @@ Environment variables (set by the runtime env launcher or local dev kit):
 - CUDA_VISIBLE_DEVICES: Set by launcher to isolate GPU
 - RECLAIM_IDLE_MS: Threshold for reclaiming stale messages (default: 900000)
 - RECLAIM_INTERVAL_SECS: How often to run reclaim (default: 30)
-- PLUGIN_DIR: Comma or colon-separated list of plugin directories
+- PLUGIN_DIR: List of plugin directories or explicit plugin.yaml files
 - DEFAULT_OUTPUT_DIR: Base directory for workflow outputs
 
 Lifecycle:
@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import errno
 import faulthandler
 import inspect
 import json
@@ -64,11 +65,15 @@ if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
 from plugin_runtime import (  # noqa: E402
+    PluginManifestLoader,
+    apply_pipeline_updates,
     build_context as build_plugin_context,
-    ensure_workflow_enabled,
     get_workflow_instance,
     load_plugin_module as runtime_load_plugin_module,
+    merge_registered_artifacts,
+    primary_artifact_path,
     resolve_phase_hook,
+    resolve_plugin_manifest,
     resolve_workflow_hook,
     workflow_is_cacheable,
 )
@@ -97,6 +102,10 @@ except Exception as exc:  # pragma: no cover - best-effort diagnostics
 # Configuration
 # =============================================================================
 
+# Python release packaging requires workers with execute-stage completion and
+# reservation handling compatible with the application CLI.
+PNMS_WORKER_PROTOCOL_VERSION = 1
+
 # Reclaim configuration
 RECLAIM_IDLE_MS = int(os.environ.get("RECLAIM_IDLE_MS", "900000"))  # 15 minutes
 RECLAIM_INTERVAL_SECS = int(os.environ.get("RECLAIM_INTERVAL_SECS", "30"))
@@ -109,7 +118,6 @@ _IN_FLIGHT_MESSAGE_IDS_LOCK = threading.Lock()
 # Output directory
 DEFAULT_OUTPUT_DIR = os.environ.get("DEFAULT_OUTPUT_DIR", "/outputs")
 REDIS_STREAM_PREFIX = os.environ.get("REDIS_STREAM_PREFIX", "")
-DEFAULT_PLUGIN_MANIFEST_NAME = "plugin.yaml"
 PARENT_TERMINAL_PREFIX = os.environ.get(
     "PHYSICSNEMO_SERVE_PARENT_TERMINAL_PREFIX", "parent_terminal"
 )
@@ -433,13 +441,16 @@ def _normalize_legacy_execute_result(
 ) -> dict[str, Any]:
     normalized_result = dict(result)
 
-    if not isinstance(normalized_result.get("artifacts"), list):
-        normalized_result["artifacts"] = _legacy_artifacts_from_context(ctx)
-    elif not normalized_result["artifacts"]:
-        normalized_result["artifacts"] = _legacy_artifacts_from_context(ctx)
-
     if normalized_result.get("output_path") is None:
-        normalized_result["output_path"] = _primary_registered_output_path(ctx)
+        normalized_result["output_path"] = primary_artifact_path(
+            normalized_result.get("artifacts")
+        ) or _primary_registered_output_path(ctx)
+
+    normalized_result["artifacts"] = merge_registered_artifacts(
+        normalized_result.get("artifacts"),
+        ctx.get("outputs"),
+        output_path=normalized_result.get("output_path"),
+    )
 
     normalized_result.setdefault("status", "succeeded")
     normalized_result.setdefault("execution_time_seconds", execution_time)
@@ -513,12 +524,15 @@ class ModelCacheWarmupLock:
             char if char.isalnum() or char in ("-", "_", ".") else "_"
             for char in lock_name
         )
-        lock_dir = Path(
-            os.environ.get(
-                "PHYSICSNEMO_SERVE_MODEL_CACHE_LOCK_DIR",
-                "/tmp/physicsnemo-serve-model-cache-locks",
-            )
-        )
+        if os.name == "nt":
+            # Windows treats device names such as NUL as reserved with extensions.
+            safe_name = f"workflow-{safe_name}"
+        configured_dir = os.environ.get("PHYSICSNEMO_SERVE_MODEL_CACHE_LOCK_DIR")
+        if configured_dir is None:
+            temp_dir = tempfile.gettempdir() if os.name == "nt" else "/tmp"
+            lock_dir = Path(temp_dir) / "physicsnemo-serve-model-cache-locks"
+        else:
+            lock_dir = Path(configured_dir)
         self.lock_path = lock_dir / f"{safe_name}.lock"
         self.marker_path = lock_dir / f"{safe_name}.prepared"
         self.timeout_secs = float(
@@ -526,33 +540,62 @@ class ModelCacheWarmupLock:
         )
         self._handle: Any | None = None
 
-    def __enter__(self) -> "ModelCacheWarmupLock":
-        import fcntl
+    @staticmethod
+    def _try_acquire(handle: Any) -> bool:
+        if os.name == "nt":
+            import msvcrt
 
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = self.lock_path.open("a+", encoding="utf-8")
-        deadline = time.monotonic() + self.timeout_secs
-        while True:
+            # Windows byte locks may extend beyond the end of an empty file.
+            handle.seek(0)
             try:
-                fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._handle.seek(0)
-                self._handle.truncate()
-                self._handle.write(f"pid={os.getpid()} acquired_at={_utc_now_iso()}\n")
-                self._handle.flush()
-                return self
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                if error.errno != errno.EACCES:
+                    raise
+                return False
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                return False
+        return True
+
+    def __enter__(self) -> "ModelCacheWarmupLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.lock_path.open("a+", encoding="utf-8")
+        deadline = time.monotonic() + self.timeout_secs
+        try:
+            while not self._try_acquire(handle):
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"Timed out waiting for model cache lock {self.lock_path}"
                     )
                 time.sleep(0.25)
+            if os.name != "nt":
+                handle.seek(0)
+                handle.truncate()
+                handle.write(f"pid={os.getpid()} acquired_at={_utc_now_iso()}\n")
+                handle.flush()
+        except BaseException:
+            handle.close()
+            raise
+        self._handle = handle
+        return self
 
     def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> bool:
-        import fcntl
-
         if self._handle is not None:
             try:
-                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+                if os.name == "nt":
+                    import msvcrt
+
+                    self._handle.seek(0)
+                    msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
             finally:
                 self._handle.close()
                 self._handle = None
@@ -1804,22 +1847,11 @@ class WorkflowExecutor:
                     logger.debug("Cached workflow cleanup traceback", exc_info=True)
 
 
-def _plugin_dirs() -> list[Path]:
-    """Resolve plugin search directories from environment."""
-    raw = os.environ.get("PLUGIN_DIR") or ""
-    dirs: list[Path] = []
-    for item in raw.replace(",", os.pathsep).split(os.pathsep):
-        candidate = item.strip()
-        if candidate:
-            dirs.append(Path(candidate).expanduser().resolve())
-    return dirs
-
-
 def _load_plugin_manifest(manifest_path: Path) -> dict[str, Any]:
     """Load a plugin manifest from disk."""
     try:
         with manifest_path.open("r", encoding="utf-8") as handle:
-            manifest = yaml.safe_load(handle) or {}
+            manifest = yaml.load(handle, Loader=PluginManifestLoader) or {}
     except FileNotFoundError as exc:
         raise ValueError(f"Plugin manifest not found: {manifest_path}") from exc
     except yaml.YAMLError as exc:
@@ -1832,29 +1864,7 @@ def _load_plugin_manifest(manifest_path: Path) -> dict[str, Any]:
 
 def _resolve_plugin_manifest(workflow_id: str) -> tuple[Path, dict[str, Any]]:
     """Resolve a workflow id to a plugin directory and loaded manifest."""
-    ensure_workflow_enabled(workflow_id)
-
-    for plugin_dir in _plugin_dirs():
-        manifest_path = plugin_dir / workflow_id / DEFAULT_PLUGIN_MANIFEST_NAME
-        if manifest_path.is_file():
-            manifest = _load_plugin_manifest(manifest_path)
-            manifest_id = manifest.get("metadata", {}).get("id")
-            if manifest_id and manifest_id != workflow_id:
-                raise ValueError(
-                    f"Plugin manifest id mismatch for '{workflow_id}': found '{manifest_id}'"
-                )
-            return manifest_path.parent, manifest
-
-        direct_manifest_path = plugin_dir / DEFAULT_PLUGIN_MANIFEST_NAME
-        if direct_manifest_path.is_file():
-            manifest = _load_plugin_manifest(direct_manifest_path)
-            manifest_id = manifest.get("metadata", {}).get("id")
-            if manifest_id == workflow_id:
-                return plugin_dir, manifest
-
-    raise ValueError(
-        f"Plugin workflow '{workflow_id}' not found in plugin directories: {_plugin_dirs()}"
-    )
+    return resolve_plugin_manifest(workflow_id, manifest_loader=_load_plugin_manifest)
 
 
 def _decode_payload_object(payload_raw: Any) -> dict[str, Any]:
@@ -1938,7 +1948,12 @@ def _should_persist_run_status_after_execute(
     if not isinstance(next_stage, dict):
         return True
 
-    return next_stage.get("phase") not in {"postprocess", "publish", "schedule"}
+    return next_stage.get("phase") not in {
+        "execute",
+        "postprocess",
+        "publish",
+        "schedule",
+    }
 
 
 def _validate_fanout_handoff(payload: dict[str, Any], result: dict[str, Any]) -> None:
@@ -1976,18 +1991,6 @@ def _should_mark_publication_skipped_after_execute_failure(
     return not (isinstance(next_stage, dict) and next_stage.get("phase") == "publish")
 
 
-_PIPELINE_UPDATE_KEYS = {
-    "operation",
-    "parameters",
-    "request",
-    "resource_profile",
-    "batch_profile",
-    "prefetch_plan",
-    "fanout_profile",
-    "fanout_items",
-}
-
-
 def _result_without_private_pipeline_updates(result: dict[str, Any]) -> dict[str, Any]:
     sanitized = dict(result)
     sanitized.pop("_pipeline_updates", None)
@@ -2000,19 +2003,6 @@ def _is_success_status(raw_status: Any) -> bool:
         "succeeded",
         "completed",
     }
-
-
-def _merge_pipeline_updates(
-    payload: dict[str, Any],
-    result: dict[str, Any],
-) -> None:
-    updates = result.get("_pipeline_updates")
-    if not isinstance(updates, dict):
-        return
-
-    for key in _PIPELINE_UPDATE_KEYS:
-        if key in updates:
-            payload[key] = copy.deepcopy(updates[key])
 
 
 def _move_execution_field(
@@ -2150,7 +2140,7 @@ def _build_primary_completion(
         handoff_payload = copy.deepcopy(payload)
         handoff_payload["result"] = result_for_handoff
         if result_succeeded:
-            _merge_pipeline_updates(handoff_payload, result)
+            apply_pipeline_updates(handoff_payload, result.get("_pipeline_updates"))
         stage_context = handoff_payload.get("stage_context")
         if isinstance(stage_context, dict):
             stage_context["current_stage_id"] = next_stage.get("id")
@@ -2342,23 +2332,26 @@ def _normalize_batch_info(
 
 
 def _build_release_envelope(
-    run_id: str,
-    resource_id: int,
-    memory_mb: int,
-    status: str,
-    parent_run_id: str | None = None,
-) -> dict[str, Any]:
-    """Build a release payload for the scheduler release stream."""
-    payload = {
-        "run_id": run_id,
+    payload: dict[str, Any], result: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Build a release only for a worker that can own a GPU reservation."""
+    # A direct CPU stage can inherit GPU allocation fields from a prior stage.
+    device_kind = os.environ.get("GPU_DEVICE_KIND", "gpu").strip().lower() or "gpu"
+    if device_kind != "gpu":
+        return None
+
+    resource_id, memory_mb = extract_resource_info(payload)
+    release = {
+        "run_id": result["run_id"],
         "resource_id": resource_id,
         "memory_mb": memory_mb,
-        "status": status,
+        "status": result["status"],
         "released_at": datetime.now(timezone.utc).isoformat(),
     }
+    parent_run_id = result.get("parent_run_id") or payload.get("parent_run_id")
     if parent_run_id:
-        payload["parent_run_id"] = parent_run_id
-    return payload
+        release["parent_run_id"] = parent_run_id
+    return release
 
 
 def _stream_entry(run_id: str, payload: dict[str, Any], stage: str) -> dict[str, Any]:
@@ -2960,21 +2953,14 @@ def complete_job(
     job: dict,
     result: dict,
 ) -> None:
-    """
-    Complete a job by sending to the next primary stage and the release stream.
+    """Send the job's completion to the next stage or the results stream.
 
-    The primary destination is either:
-    1. `postprocess`, when the plugin pipeline declares it after execute
-    2. `results`, otherwise
-
-    The release stream is always emitted so the scheduler can free the GPU.
+    GPU workers also emit a release so the scheduler can free the reservation.
     """
     run_id = result["run_id"]
     status = result["status"]
-    resource_id, memory_mb = extract_resource_info(job.get("payload", "{}"))
     payload_obj = _decode_payload_object(job.get("payload", "{}"))
-    parent_run_id = result.get("parent_run_id") or payload_obj.get("parent_run_id")
-    release_stream = resolve_output_stream("release")
+    release = _build_release_envelope(payload_obj, result)
     if isinstance(result.get("batch_results"), list):
         primary_outputs = _build_batch_primary_outputs(stream_name, payload_obj, result)
         for (
@@ -3014,30 +3000,20 @@ def complete_job(
             worker_identity_tag(),
         )
 
-    # Step 2: Send to release stream to free GPU for scheduler
-    release_msg_id = redis_client.xadd(
-        release_stream,
-        _stream_entry(
-            run_id,
-            _build_release_envelope(
-                run_id,
-                resource_id,
-                memory_mb,
-                status,
-                parent_run_id=parent_run_id,
-            ),
-            "release",
-        ),
-    )
-    logger.info(
-        "Sent to '%s' stream: %s (resource_id=%s) %s",
-        release_stream,
-        release_msg_id,
-        resource_id,
-        worker_identity_tag(),
-    )
+    if release is not None:
+        release_stream = resolve_output_stream("release")
+        release_msg_id = redis_client.xadd(
+            release_stream, _stream_entry(run_id, release, "release")
+        )
+        logger.info(
+            "Sent to '%s' stream: %s (resource_id=%s) %s",
+            release_stream,
+            release_msg_id,
+            release["resource_id"],
+            worker_identity_tag(),
+        )
 
-    # Step 3: ACK the original message (remove from pending)
+    # ACK the original message (remove from pending).
     msg_id = job.get("msg_id")
     if msg_id:
         redis_client.xack(stream_name, "workers", msg_id)
@@ -3057,11 +3033,8 @@ async def complete_job_async(
         )
 
     run_id = result["run_id"]
-    status = result["status"]
-    resource_id, memory_mb = extract_resource_info(msg.payload)
     payload_obj = _decode_payload_object(msg.payload)
-    parent_run_id = result.get("parent_run_id") or payload_obj.get("parent_run_id")
-    release_stream = resolve_output_stream("release")
+    release = _build_release_envelope(payload_obj, result)
     output_targets = []
     if isinstance(result.get("batch_results"), list):
         for (
@@ -3091,27 +3064,23 @@ async def complete_job_async(
                 stage=primary_stage,
             )
         )
-    output_targets.append(
-        Output(
-            release_stream,
-            json.dumps(
-                _build_release_envelope(
-                    run_id,
-                    resource_id,
-                    memory_mb,
-                    status,
-                    parent_run_id=parent_run_id,
-                )
-            ),
-            stage="release",
+    if release is not None:
+        output_targets.append(
+            Output(
+                resolve_output_stream("release"), json.dumps(release), stage="release"
+            )
         )
-    )
+    if not output_targets:
+        # Batches without any usable item results still acknowledge the source.
+        await qm.ack_message(msg)
+        return
+
     message_ids = await qm.forward_many(msg, output_targets)
 
     logger.info(
-        "Fanned out primary outputs and release: run_id=%s resource_id=%s ids=%s %s",
+        "Fanned out completion: run_id=%s resource_id=%s ids=%s %s",
         run_id,
-        resource_id,
+        release["resource_id"] if release is not None else None,
         message_ids,
         worker_identity_tag(),
     )

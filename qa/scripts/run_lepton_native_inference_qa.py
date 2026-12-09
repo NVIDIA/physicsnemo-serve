@@ -54,17 +54,18 @@ def extract_summary(output: str) -> dict:
 
 
 def decode_historical_logs(output: str) -> str:
-    """Undo the timestamp and JSON encoding applied by `lep log get`."""
+    """Strip timestamps from raw and JSON-quoted `lep log get` lines."""
     lines = []
     for line in output.splitlines():
         match = re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}\|(.*)$", line)
         if not match:
             continue
+        message = match[1]
         try:
-            value = json.loads(match.group(1))
+            value = json.loads(message)
         except json.JSONDecodeError:
-            continue
-        lines.append(value if isinstance(value, str) else json.dumps(value))
+            value = message
+        lines.append(value if isinstance(value, str) else message)
     return "\n".join(lines)
 
 

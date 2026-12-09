@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 import hashlib
 import math
+import os
 import re
 import shlex
 import sys
@@ -13,13 +14,38 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "application-cli/src"))
-from pnms_app.common import digest, parse_json, read_json, sorted_inventory  # noqa: E402
+from pnms_app.common import (  # noqa: E402
+    digest,
+    file_identity,
+    parse_json,
+    read_json,
+    sorted_inventory,
+)
+from pnms_app.source import export_inventory  # noqa: E402
 from qa.scripts import run_lepton_native_inference_qa as lifecycle  # noqa: E402
 from qa.native_inference import pnms_http_job as job  # noqa: E402
 from qa.native_inference import pnms_local_job as local_job  # noqa: E402
 from scripts.prepare_pnms_qa_context import committed_source_sha256  # noqa: E402
 
 RUNNER_PATH = "qa/native_inference/pnms_http_job.py"
+
+
+def _runner_source_sha256(revision):
+    if (ROOT / ".git").exists():
+        return committed_source_sha256(ROOT, revision, RUNNER_PATH)
+    records, _ = export_inventory(os.environ.get("PNMS_SOURCE_METADATA"), revision)
+    runner = ROOT / RUNNER_PATH
+    record = records.get(RUNNER_PATH)
+    job.require(
+        isinstance(record, dict)
+        and record.get("symlink") is None
+        and runner.is_file()
+        and runner.resolve() == runner
+        and file_identity(runner)
+        == {key: record.get(key) for key in ("sha256", "size_bytes")},
+        "HTTP QA runner differs from the frozen source inventory",
+    )
+    return record["sha256"]
 
 
 def build_parser():
@@ -236,7 +262,7 @@ def build_job_command(args, name):
         "--image-digest",
         args.image,
         "--expected-runner-sha256",
-        committed_source_sha256(ROOT, args.expected_source_sha, RUNNER_PATH),
+        _runner_source_sha256(args.expected_source_sha),
         "--startup-timeout",
         str(args.startup_timeout),
         "--request-timeout",
@@ -325,7 +351,7 @@ def validate_report(report, *, args):
     )
     job.require(
         environment.get("runner_sha256")
-        == committed_source_sha256(ROOT, args.expected_source_sha, RUNNER_PATH),
+        == _runner_source_sha256(args.expected_source_sha),
         "HTTP QA runner source differs from its controller",
     )
     job.require(

@@ -1150,6 +1150,8 @@ class Docker:
         self.config_digest = "sha256:" + "b" * 64
         self.other_id = "sha256:" + "0" * 64
         self.build_iid = None
+        self.build_metadata = {}
+        self.history_manifest = None
         self.local_tags = {}
         self.registry_tags = {}
         self.manifests = {}
@@ -1247,6 +1249,12 @@ class Docker:
                 self.build_iid or self.image_id
             )
             self.local_tags[command[command.index("--tag") + 1]] = self.image_id
+        if "--metadata-file" in command:
+            Path(command[command.index("--metadata-file") + 1]).write_text(
+                json.dumps(self.build_metadata)
+            )
+        if command[4:7] == ["history", "inspect", "attachment"]:
+            return subprocess.CompletedProcess(command, 0, self.history_manifest, b"")
         if command[:3] == ["docker", "image", "inspect"]:
             reference = command[-1]
             inspected = {
@@ -1599,13 +1607,23 @@ def test_containerd_manifest_id_is_kept_separate_from_runtime_config_identity(
     assert docker.config_digest not in content
 
 
-def test_containerd_image_without_config_metadata_is_not_mislabeled(
-    tmp_path, monkeypatch, source_repository
+@pytest.mark.parametrize("history", ["matching", "different-manifest", "missing"])
+def test_containerd_image_uses_verified_build_history_for_missing_config_digest(
+    tmp_path, monkeypatch, source_repository, history
 ):
     from pnms_app import bundle
 
     monkeypatch.setattr(bundle, "verify", lambda *args: {})
     docker = Docker(containerd=True, missing_config_digest=True)
+    docker.image_id = docker.manifest_digest
+    if history != "missing":
+        docker.build_metadata = {"buildx.build.ref": "pnms-builder/worker/build-record"}
+        manifest = (
+            docker.manifest_digest
+            if history == "matching"
+            else docker.other_manifest_digest
+        )
+        docker.history_manifest = docker.manifests[manifest]
     project = {"name": "app", "serve": {"image": "runtime@sha256:" + "d" * 64}}
     built = {
         "runtime": "cpp",
@@ -1616,16 +1634,43 @@ def test_containerd_image_without_config_metadata_is_not_mislabeled(
         "source_sha": _git(source_repository, "rev-parse", "HEAD"),
     }
 
-    with pytest.raises(ValueError, match="config.*(digest|identity|metadata)"):
-        images.build_image(
+    def package():
+        return images.build_image(
             project,
             built,
             root=tmp_path,
             repository=source_repository,
-            image="app:0.1",
+            image="registry/app:0.1",
             runner=docker,
+            push=True,
         )
-    assert not any(cmd[:2] == ["docker", "push"] for cmd in docker.commands)
+
+    if history == "missing":
+        with pytest.raises(ValueError, match="config.*digest"):
+            package()
+        assert not docker.pushes
+        assert not any("attachment" in command for command in docker.commands)
+    elif history == "different-manifest":
+        with pytest.raises(ValueError, match="manifest digest does not match"):
+            package()
+        assert not docker.pushes
+    else:
+        result = package()
+        assert result["image_config_digest"] == docker.config_digest
+        assert result["image_id"] == docker.manifest_digest
+        assert result["registry_digest"].endswith("@" + docker.manifest_digest)
+        assert [
+            "docker",
+            "buildx",
+            "--builder",
+            "pnms-builder",
+            "history",
+            "inspect",
+            "attachment",
+            "build-record",
+            docker.manifest_digest,
+        ] in docker.commands
+        assert docker.pushes
 
 
 @pytest.mark.parametrize("fault", ["overwritten_entrypoint", "base_forwards_commands"])

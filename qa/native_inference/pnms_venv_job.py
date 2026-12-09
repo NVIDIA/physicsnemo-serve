@@ -536,7 +536,9 @@ def parser():
     result.add_argument("--requirements", type=Path, action="append", required=True)
     result.add_argument("--requirements-sha256", action="append", required=True)
     result.add_argument("--wheelhouse", type=Path)
-    result.add_argument("--tensorrt-root", type=Path, default=Path("/usr"))
+    result.add_argument(
+        "--tensorrt-root", type=Path, default=os.environ.get("TENSORRT_ROOT") or "/usr"
+    )
     result.add_argument("--tensorrt-cuda-major", choices=("12", "13"), default="13")
     result.add_argument("--output", type=Path, required=True)
     result.add_argument("--run-id", required=True)

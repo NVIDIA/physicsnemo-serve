@@ -1,4 +1,4 @@
-"""CPU contracts for PR5 CI wiring; acceptance executes only on Lepton."""
+"""CPU contracts for pnms CI wiring; acceptance executes only on Lepton."""
 
 import hashlib
 import json
@@ -44,8 +44,8 @@ def test_profile_workflow_requires_fresh_venv_and_exact_bundle_http():
         in commands
     )
     assert "--include-python" in commands
-    assert "leptonai==0.27.2" in commands
-    assert "run_lepton_model_builder_image_qa" not in commands
+    assert "uv tool install leptonai==0.48.1" in commands
+    assert "run_lepton_model_builder_image_qa.py" in commands
     assert "run_pnms_release" not in commands
     assert not any(step.get("continue-on-error") for step in steps)
     assert steps[-1]["if"] == "always()"
@@ -58,7 +58,14 @@ def test_profile_workflow_isolates_two_invocations_in_one_caller_run(tmp_path):
     assert identity["shell"] == "python3 {0}"
     commands = "\n".join(step.get("run", "") for step in steps)
     suffixes = re.findall(r'--run-id "\$PNMS_QA_RUN(-[a-z-]+)"', commands)
-    assert suffixes == ["-stage", "-venv", "-venv-http", "-local", "-http"]
+    assert suffixes == [
+        "-stage",
+        "-builder-image",
+        "-venv",
+        "-venv-http",
+        "-local",
+        "-http",
+    ]
 
     caller_run = {"GITHUB_RUN_ID": "123456789012", "GITHUB_RUN_ATTEMPT": "2"}
     stage_names, artifact_names = [], []

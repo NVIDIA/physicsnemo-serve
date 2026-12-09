@@ -346,7 +346,7 @@ def test_isolation_rejects_global_dist_packages_even_with_venv_prefix(tmp_path):
         job.verify_isolation(details, tmp_path)
 
 
-def controller_args(tmp_path):
+def controller_args(tmp_path, *extra):
     from scripts import run_lepton_pnms_venv_qa as controller
 
     args = controller.build_parser().parse_args(
@@ -373,6 +373,7 @@ def controller_args(tmp_path):
             "/outputs/qa-inputs/requirements.txt",
             "--requirements-sha256",
             "0" * 64,
+            *extra,
         ]
     )
     return controller, args
@@ -394,6 +395,30 @@ def test_controller_is_finite_ordinary_job_and_passes_pinned_inputs(tmp_path):
         == "/outputs/qa-inputs/requirements.txt"
     )
     assert remote[remote.index("--requirements-sha256") + 1] == "0" * 64
+
+
+@pytest.mark.parametrize(
+    ("image_root", "explicit_root", "expected"),
+    [
+        (None, None, "/usr"),
+        ("/opt/physicsnemo-tensorrt", None, "/opt/physicsnemo-tensorrt"),
+        ("/opt/physicsnemo-tensorrt", "/custom", "/custom"),
+    ],
+)
+def test_generated_fresh_venv_job_uses_image_tensorrt_root(
+    tmp_path, monkeypatch, image_root, explicit_root, expected
+):
+    extra = ["--tensorrt-root", explicit_root] if explicit_root else []
+    controller, args = controller_args(tmp_path, *extra)
+    command = controller.build_job_command(args, "unit-job")
+    remote = shlex.split(command[command.index("--command") + 1])
+    runner = remote.index("/workspace/qa/native_inference/pnms_venv_job.py")
+    if image_root is None:
+        monkeypatch.delenv("TENSORRT_ROOT", raising=False)
+    else:
+        monkeypatch.setenv("TENSORRT_ROOT", image_root)
+
+    assert job.parser().parse_args(remote[runner + 1 :]).tensorrt_root == Path(expected)
 
 
 def test_windows_controller_uses_posix_paths_for_linux_job(tmp_path, monkeypatch):

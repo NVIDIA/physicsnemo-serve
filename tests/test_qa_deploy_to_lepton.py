@@ -7,11 +7,16 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_deploy_preview_redacts_sensitive_env_names_case_insensitively(tmp_path):
+@pytest.mark.parametrize("mount_enabled", [True, False])
+def test_deploy_preview_redacts_sensitive_env_names_case_insensitively(
+    tmp_path, mount_enabled
+):
     fake_lep = tmp_path / "lep"
     fake_lep.write_text("#!/bin/sh\nexit 0\n")
     fake_lep.chmod(0o755)
@@ -21,6 +26,7 @@ def test_deploy_preview_redacts_sensitive_env_names_case_insensitively(tmp_path)
         "LEPTON_WORKSPACE_ID": "workspace",
         "LEPTON_WORKSPACE_TOKEN": "workspace-token-secret-value",
         "LEPTON_ENDPOINT_TOKEN": "endpoint-token-secret-value",
+        "LEPTON_NFS_PATH": "/mnt/shared/test",
     }
     env.pop("USER", None)
 
@@ -43,6 +49,7 @@ def test_deploy_preview_redacts_sensitive_env_names_case_insensitively(tmp_path)
             "ApiToken=mixed-case-secret-value",
             "--env",
             "LOG_LEVEL=debug",
+            *([] if mount_enabled else ["--no-mount"]),
             "--dry-run",
         ],
         cwd=REPO_ROOT,
@@ -61,4 +68,5 @@ def test_deploy_preview_redacts_sensitive_env_names_case_insensitively(tmp_path)
     assert "--tokens <redacted>" in output
     assert "database_password=<redacted>" in output
     assert "ApiToken=<redacted>" in output
+    assert ("--mount /mnt/shared/test:" in output) is mount_enabled
     assert "LOG_LEVEL=debug" in output

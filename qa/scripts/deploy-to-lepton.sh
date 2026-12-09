@@ -74,6 +74,7 @@ LEPTON_NFS_PATH="${LEPTON_NFS_PATH:-$(_cfg nfs_mount_base)/${USER}}"
 LEPTON_MOUNT_TARGET="${LEPTON_MOUNT_TARGET:-/outputs}"
 LEPTON_CONTAINER_ENVS=()
 
+MOUNT_ENABLED=1
 SKIP_BUILD=0
 SKIP_PUSH=0
 WAIT_FOR_READY=1
@@ -133,6 +134,7 @@ Mounts:
   --nfs-path PATH           LEPTON_NFS_PATH        Host NFS path (default: from deploy/config.yaml)
   --mount-target PATH       LEPTON_MOUNT_TARGET    Container mount target (default: /outputs)
   --lustre-storage NAME     LEPTON_LUSTRE_STORAGE  NFS storage volume name (default: lepton-shared-fs)
+  --no-mount                                       Run with container-local storage
 
 Flow:
   --skip-build                                     Skip build step
@@ -184,6 +186,7 @@ while [[ $# -gt 0 ]]; do
         --env) LEPTON_CONTAINER_ENVS+=("$2"); shift 2 ;;
         --nfs-path) LEPTON_NFS_PATH="$2"; shift 2 ;;
         --mount-target) LEPTON_MOUNT_TARGET="$2"; shift 2 ;;
+        --no-mount) MOUNT_ENABLED=0; shift ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         --skip-push) SKIP_PUSH=1; shift ;;
         --no-wait) WAIT_FOR_READY=0; shift ;;
@@ -384,6 +387,10 @@ fi
 # ---------------------------------------------------------------------------
 # Summary
 
+mount_summary="disabled"
+if [[ "$MOUNT_ENABLED" -eq 1 ]]; then
+    mount_summary="$LEPTON_NFS_PATH -> $LEPTON_MOUNT_TARGET (storage: $LEPTON_LUSTRE_STORAGE)"
+fi
 cat <<EOF
 ==> Configuration
     source         : $SOURCE
@@ -396,7 +403,7 @@ cat <<EOF
     make-target    : ${MAKE_TARGET:-<n/a>}
     tag-var        : ${MAKE_TAG_VAR:-<n/a>}
     port           : $LEPTON_PORT
-    mount          : $LEPTON_NFS_PATH -> $LEPTON_MOUNT_TARGET (storage: $LEPTON_LUSTRE_STORAGE)
+    mount          : $mount_summary
     pull-secret    : $LEPTON_PULL_SECRET
     hf-token-secret: ${LEPTON_HF_TOKEN_SECRET:-<not configured>}
     skip-build=$SKIP_BUILD skip-push=$SKIP_PUSH dry-run=$DRY_RUN
@@ -465,10 +472,12 @@ deploy_args=(
     --node-group "$LEPTON_NODE_GROUP"
     --resource-shape "$LEPTON_RESOURCE_SHAPE"
     --image-pull-secrets "$LEPTON_PULL_SECRET"
-    --mount "${LEPTON_NFS_PATH}:${LEPTON_MOUNT_TARGET}:node-nfs:${LEPTON_LUSTRE_STORAGE}"
     --tokens "$LEPTON_ENDPOINT_TOKEN"
     --replicas-static 1
 )
+if [[ "$MOUNT_ENABLED" -eq 1 ]]; then
+    deploy_args+=(--mount "${LEPTON_NFS_PATH}:${LEPTON_MOUNT_TARGET}:node-nfs:${LEPTON_LUSTRE_STORAGE}")
+fi
 if [[ -n "$LEPTON_HF_TOKEN_SECRET" ]]; then
     # Keep the token value in Lepton and expose it using huggingface_hub's
     # supported environment variable name.

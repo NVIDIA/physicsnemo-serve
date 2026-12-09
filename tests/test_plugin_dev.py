@@ -5080,7 +5080,8 @@ def test_shipped_plugins_opt_into_process_cache():
         assert getattr(workflow, "cache_scope", None) == "process", workflow_id
         assert callable(getattr(workflow, "cleanup_request", None)), workflow_id
         if getattr(workflow, "model_cache_names", None):
-            assert callable(getattr(module, "prepare_model_cache", None)), workflow_id
+            # The optional module hook can prefetch assets; warmup may also
+            # verify and load everything itself.
             assert callable(getattr(workflow, "warmup", None)), workflow_id
 
 
@@ -7877,6 +7878,35 @@ WORKFLOW = DemoCapabilitiesWorkflow()
     assert launcher["env"]["WORKER_SCRIPT"].endswith("inference_worker.py")
 
 
+@pytest.mark.parametrize(
+    "admitted_request", [None, {"resource_profile": None}], ids=["legacy", "pnms"]
+)
+def test_declared_run_local_profiles_do_not_invoke_a_downloading_prepare_hook(
+    tmp_path: Path, monkeypatch, admitted_request: dict | None
+):
+    module = load_plugin_dev_module()
+    monkeypatch.setattr(
+        module,
+        "_build_run_local_profile_probe_payloads",
+        lambda *args, **kwargs: pytest.fail("profile planning invoked prepare"),
+    )
+    profiles = [
+        {
+            "executor_class": "test-gpu",
+            "device_kind": "gpu",
+            "memory_mb": 65536,
+            "tags": ["gpu"],
+        }
+    ]
+    manifest = {"developer": {"run_local": {"execute_worker_profiles": profiles}}}
+    assert (
+        module._derive_run_local_execute_worker_profiles(
+            tmp_path, manifest, admitted_request=admitted_request
+        )
+        == profiles
+    )
+
+
 def test_plugin_dev_run_local_sets_explicit_python_interpreter(tmp_path: Path):
     plugin_root = create_class_based_json_plugin(tmp_path, plugin_id="demo-python-env")
     script = repo_root() / "scripts" / "plugin_dev.py"
@@ -7942,8 +7972,9 @@ def test_plugin_dev_run_local_rejects_not_ready_plugin(tmp_path: Path):
 
 
 @pytest.mark.parametrize("server_exit", [None, 98])
+@pytest.mark.parametrize("registration_timeout", [None, 1200])
 def test_plugin_dev_run_local_stack_waits_for_server_port_and_worker_registration(
-    monkeypatch, capsys, server_exit
+    monkeypatch, capsys, server_exit, registration_timeout
 ):
     module = load_plugin_dev_module()
     events: list[tuple] = []
@@ -8022,6 +8053,8 @@ def test_plugin_dev_run_local_stack_waits_for_server_port_and_worker_registratio
             "command": "curl http://127.0.0.1:18080/v1/infer/demo-json/run"
         },
     }
+    if registration_timeout is not None:
+        plan["worker_registration_timeout_seconds"] = registration_timeout
 
     if server_exit is None:
         module.run_local_stack(plan)
@@ -8036,12 +8069,18 @@ def test_plugin_dev_run_local_stack_waits_for_server_port_and_worker_registratio
     assert not hasattr(module, "_wait_for_http_ready")
     assert ("tcp", "127.0.0.1", 16379, 10) in events
     assert ("tcp", "127.0.0.1", 18080, 30) in events
-    assert ("worker", "redis://127.0.0.1:16379/0", "execute.python.test", 10) in events
+    expected_timeout = registration_timeout or 10
+    assert (
+        "worker",
+        "redis://127.0.0.1:16379/0",
+        "execute.python.test",
+        expected_timeout,
+    ) in events
     assert (
         "worker",
         "redis://127.0.0.1:16379/0",
         "execute.python.gpu.demo:gpu:local:demo-json:0",
-        10,
+        expected_timeout,
     ) in events
     assert ("terminate_all", 3, True) in events
     assert 1.2 in sleep_calls

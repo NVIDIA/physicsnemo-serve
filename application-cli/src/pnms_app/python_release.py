@@ -405,12 +405,14 @@ def configure(
 ):
     if __package__:
         from pipeline_runtime_config import (
+            apply_hook_timeouts,
             build_runtime_config,
             direct_execute_stages,
             restore_timestamp_queues,
         )
     else:
         from pnms_release_support.pipeline_runtime_config import (
+            apply_hook_timeouts,
             build_runtime_config,
             direct_execute_stages,
             restore_timestamp_queues,
@@ -533,6 +535,7 @@ def configure(
     for role, selected in config["roles"].items():
         if "config" in base.get("roles", {}).get(role, {}):
             selected["config"] = deepcopy(base["roles"][role]["config"])
+    apply_hook_timeouts(config["roles"], runtime.get("hook_timeout_seconds"))
     first_queue = str(stages[0]["queue"])
     # The base entrypoint writes this value into a quoted Supervisor directive.
     if any(
@@ -603,6 +606,19 @@ def prepare(
     manifest = load_plugin_manifest(manifest_path)
     _restore_inferred_multipart(manifest["ingress"], _yaml_field(document, "ingress"))
     validate_python_manifest(manifest, manifest_path, document, frozen=True)
+    runtime = manifest["runtime"]
+    hook_timeouts = runtime.get("hook_timeout_seconds")
+    if isinstance(hook_timeouts, dict):
+        # Expand profile defaults for validation, but retain the image's configured
+        # timeout where the plugin did not explicitly override it.
+        authored_timeouts = _yaml_field(
+            _yaml_field(document, "runtime"), "hook_timeout_seconds"
+        )
+        runtime["hook_timeout_seconds"] = {
+            phase: timeout
+            for phase, timeout in hook_timeouts.items()
+            if _yaml_field(authored_timeouts, phase) is not None
+        }
     config_path = base_config or os.environ.get(
         "WORKER_RUNTIME_CONFIG", "/app/scripts/worker_runtime_config.json"
     )

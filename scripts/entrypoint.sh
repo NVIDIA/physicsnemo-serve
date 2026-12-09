@@ -246,10 +246,34 @@ EOF
     # Add inference server (HTTP API) if requested (priority 50 = mid priority)
     if is_worker_requested "server"; then
         if check_binary "$INFERENCE_SERVER_BIN" "inference-server"; then
+            local server_cmd="$INFERENCE_SERVER_BIN"
+            # The server snapshots plugin readiness at startup. In the combined
+            # AIFS2ENS QA deployment, wait for the worker before taking that snapshot.
+            if [[ "${PHYSICSNEMO_SERVE_ENABLED_PLUGIN_ID:-}" == "earth2-aifs2ens" &&
+                  -n "${AIFS2ENS_QA_WARMUP_MARKER:-}" ]]; then
+                if ! is_worker_requested "execute" && ! is_worker_requested "gpu"; then
+                    die "AIFS2ENS QA warmup requires the execute worker in this container"
+                fi
+                rm -f -- "$AIFS2ENS_QA_WARMUP_MARKER"
+                cat > /tmp/aifs2ens-server-wrapper.sh << 'AIFS2ENS_WRAPPER'
+#!/bin/bash
+set -euo pipefail
+deadline=$((SECONDS + 1200))
+while [[ ! -f "$AIFS2ENS_QA_WARMUP_MARKER" ]]; do
+    if (( SECONDS >= deadline )); then
+        echo "[aifs2ens-server] GPU warm-up did not finish within 1200 seconds" >&2
+        exit 1
+    fi
+    sleep 1
+done
+exec "$@"
+AIFS2ENS_WRAPPER
+                server_cmd="/bin/bash /tmp/aifs2ens-server-wrapper.sh $server_cmd"
+            fi
             cat >> "$SUPERVISORD_CONF" << EOF
 
 [program:inference-server]
-command=$INFERENCE_SERVER_BIN
+command=$server_cmd
 directory=/app
 autostart=true
 autorestart=true
@@ -765,6 +789,12 @@ shutdown_handler() {
 
 main() {
     log "Starting inference container"
+
+    # The API snapshots path readiness at startup. The worker publishes the
+    # verified checkpoint into this cache during warmup.
+    if [[ "${AIFS2ENS_FETCH_CHECKPOINT:-}" == "1" && -n "${AIFS2ENS_CHECKPOINT_DIR:-}" ]]; then
+        mkdir -p -- "$AIFS2ENS_CHECKPOINT_DIR"
+    fi
 
     # Start health stub immediately so Lepton's port probe gets a 200 on /health
     # while Redis and supervisord are still booting.

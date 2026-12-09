@@ -204,6 +204,10 @@ def pytest_configure(config):
         "markers",
         "cfd_e2e: opt-in live PhysicsNeMo-CFD GPU workflow test",
     )
+    config.addinivalue_line(
+        "markers",
+        "aifs2ens_e2e: opt-in live AIFS2ENS H100 workflow test",
+    )
 
     pathlib.Path("reports").mkdir(exist_ok=True)
     pathlib.Path("logs").mkdir(exist_ok=True)

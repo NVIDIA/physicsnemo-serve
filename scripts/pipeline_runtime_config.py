@@ -60,6 +60,28 @@ def restore_timestamp_queues(
     ]
 
 
+def apply_hook_timeouts(
+    roles: dict[str, Any], hook_timeouts: dict[str, Any] | None
+) -> None:
+    if hook_timeouts is None:
+        return
+    if not isinstance(hook_timeouts, dict):
+        raise ValueError("runtime.hook_timeout_seconds must be an object")
+    for role in ("prepare", "postprocess"):
+        timeout = hook_timeouts.get(role)
+        if timeout is None or role not in roles:
+            continue
+        if type(timeout) is not int or not 0 < timeout < 2**64:
+            raise ValueError(
+                f"runtime.hook_timeout_seconds.{role} must be a positive 64-bit unsigned integer"
+            )
+        role_settings = roles[role]
+        role_settings["config"] = {
+            **(role_settings.get("config") or {}),
+            "hook_timeout_secs": timeout,
+        }
+
+
 def build_runtime_config(
     stages: list[dict[str, Any]],
     *,

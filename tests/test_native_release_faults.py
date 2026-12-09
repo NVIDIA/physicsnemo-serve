@@ -107,11 +107,12 @@ def redis(tmp_path):
 def claim_request(redis, *, begin=True):
     stream = worker()["stream"]
     original = {"resource_id": 0, "memory_mb": 12345}
+    group = "native:grp"
+    # Provision the group before the observer can see a delivery.
+    redis.call("XGROUP", "CREATE", stream, group, "0", "MKSTREAM")
     message = redis.call(
         "XADD", stream, "*", "run_id", "run-one", "payload", json.dumps(original)
     )
-    group = "native:grp"
-    redis.call("XGROUP", "CREATE", stream, group, "0")
     redis.call(
         "XREADGROUP", "GROUP", group, "old-consumer", "COUNT", 1, "STREAMS", stream, ">"
     )

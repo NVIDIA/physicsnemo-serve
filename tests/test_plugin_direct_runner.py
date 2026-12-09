@@ -90,6 +90,40 @@ def _run_direct(
     )
 
 
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        ("PrepareDeferred", "Prepare deferred: inputs unavailable"),
+        ("PrepareFailed", "Prepare failed: inputs unavailable"),
+    ],
+)
+def test_direct_runner_does_not_execute_unready_inputs(
+    tmp_path: Path, outcome: str, error: str
+) -> None:
+    plugin_root = _write_plugin(
+        tmp_path,
+        plugin_id="direct-prepare-outcome",
+        profile="simple",
+        request_schema={"type": "object"},
+        workflow=f"""
+from plugin_sdk import PluginWorkflow, {outcome}
+
+class Workflow(PluginWorkflow):
+    def prepare(self, request, ctx):
+        return {outcome}("inputs unavailable")
+
+    def execute(self, ctx):
+        raise AssertionError("unready request reached execute")
+
+WORKFLOW = Workflow
+""",
+    )
+    result = _run_direct(plugin_root, {}, tmp_path / "output")
+    assert result.returncode == 1
+    assert error in result.stderr
+    assert "unready request reached execute" not in result.stderr
+
+
 def test_direct_runner_executes_postprocess_pipeline_without_services(
     tmp_path: Path,
 ) -> None:

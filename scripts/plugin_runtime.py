@@ -26,6 +26,8 @@ from plugin_sdk import (
     PostprocessContext,
     PostprocessOutcome,
     PrepareContext,
+    PrepareDeferred,
+    PrepareFailed,
     PrepareResult,
     PriorResult,
     RawRequest,
@@ -791,6 +793,11 @@ def build_prior_result(payload: dict[str, Any]) -> PriorResult[Any]:
 def serialize_prepare_result(result: Any) -> dict[str, Any]:
     if result is None:
         return {}
+    if isinstance(result, (PrepareDeferred, PrepareFailed)):
+        if not isinstance(result.reason, str) or not result.reason.strip():
+            raise ValueError("A prepare outcome requires a nonempty reason")
+        status = "deferred" if isinstance(result, PrepareDeferred) else "failed"
+        return {"prepare_outcome": {"status": status, "reason": result.reason}}
     if isinstance(result, PrepareResult):
         response: dict[str, Any] = {
             "parameters": model_to_jsonable(result.inputs),
@@ -809,8 +816,28 @@ def serialize_prepare_result(result: Any) -> dict[str, Any]:
     if isinstance(result, dict):
         return result
     raise TypeError(
-        f"Plugin prepare hook returned {type(result).__name__}, expected PrepareResult or dict"
+        f"Plugin prepare hook returned {type(result).__name__}, "
+        "expected PrepareResult, PrepareDeferred, PrepareFailed, or dict"
     )
+
+
+def check_synchronous_prepare_outcome(result: dict[str, Any]) -> None:
+    if "prepare_outcome" not in result:
+        return
+    outcome = result["prepare_outcome"]
+    if not isinstance(outcome, dict):
+        raise ValueError("Invalid prepare_outcome")
+    status = outcome.get("status")
+    reason = outcome.get("reason")
+    if (
+        status not in ("deferred", "failed")
+        or not isinstance(reason, str)
+        or not reason.strip()
+    ):
+        raise ValueError("Invalid prepare_outcome")
+    if status == "deferred":
+        raise RuntimeError(f"Prepare deferred: {reason}. Retry when inputs are ready.")
+    raise RuntimeError(f"Prepare failed: {reason}")
 
 
 def serialize_postprocess_result(result: Any) -> dict[str, Any]:

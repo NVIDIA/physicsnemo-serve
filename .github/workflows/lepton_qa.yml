@@ -21,6 +21,7 @@ on:
         options:
           - all
           - cicd
+          - aurora_e2e
           - crps
           - benchmark
           - parity
@@ -149,6 +150,7 @@ jobs:
               benchmark)    RUN_BENCHMARK=true ;;
               parity)       RUN_PARITY=true ;;
               aifs2ens_e2e) RUN_AIFS2ENS=true ;;
+              aurora_e2e)   ;; # The endpoint job handles this opt-in suite.
             esac
           elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
             RUN_AIFS2ENS=true
@@ -249,12 +251,15 @@ jobs:
             set_status pending "Lepton QA (AIFS2ENS)" "Queued"
           fi
 
-  # ─── CICD: deploy → pytest → teardown ──────────────────────────────
+  # ─── Endpoint QA: deploy → pytest → teardown ───────────────────────
   cicd:
-    name: Lepton QA (cicd)
+    name: Lepton QA (${{ github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e' && 'aurora_e2e' || 'cicd' }})
     needs: [gate]
     runs-on: linux-amd64-cpu4
-    if: always() && needs.gate.result == 'success' && needs.gate.outputs.run_cicd == 'true'
+    if: >-
+      always() && needs.gate.result == 'success' &&
+      (needs.gate.outputs.run_cicd == 'true' ||
+       (github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e'))
     steps:
       - uses: actions/checkout@v4
         with:
@@ -267,7 +272,7 @@ jobs:
           uv tool install leptonai
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run CICD tests
+      - name: Run endpoint tests
         env:
           IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
           LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
@@ -280,6 +285,7 @@ jobs:
           IMAGE_NAME: ${{ secrets.NGC_IMAGE }}
           PULL_SECRET: ${{ secrets.PULL_SECRET }}
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
+          QA_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e' && 'aurora_e2e' || 'cicd' }}
         run: |
           if [[ "$IMAGE_TAG" == *"/"* ]]; then
             FULL_IMAGE="$IMAGE_TAG"
@@ -289,7 +295,17 @@ jobs:
           uv run --extra qa python -u qa/scripts/run_qa.py \
             --service rust \
             --image-tag "$FULL_IMAGE" \
-            --suite cicd
+            --suite "$QA_SUITE"
+
+      - name: Preserve Aurora QA evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.suite == 'aurora_e2e'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurora-endpoint-qa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/endpoint-logs/*.log
+            artifacts/pytest-results/*.xml
+            artifacts/aurora-e2e/*/*.json
 
   aifs2ens-e2e:
     name: Lepton QA (AIFS2ENS)

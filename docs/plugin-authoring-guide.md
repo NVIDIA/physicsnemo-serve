@@ -155,6 +155,8 @@ Plugins provide Python hooks. The framework decides where they run.
   - normalize execution inputs into `PrepareResult.inputs`
   - optionally return `resource_profile`, `prefetch_plan`, `batch_profile`, `fanout_profile`, and `fanout_items`
   - use `ctx.run_id`, `ctx.run_dir`, and `ctx.default_resource_profile` for prepare-time context
+  - return `PrepareDeferred(reason)` to keep a run queued in prepare for a later attempt, or `PrepareFailed(reason)` to finish it through the results stage
+  - when `ctx.stage_context["resource_profile_probe"]` is true, the local launcher needs the resource profile for its example. Return the profile without acquiring inputs or deferring the probe.
 - `execute(ctx)`
   - low-level compatibility hook used by older plugins
 - `run(inputs, ctx)`
@@ -275,7 +277,14 @@ the scheduler routes fanout children to it.
 
 ## Prepare Output Contract
 
-`prepare()` returns `PrepareResult`.
+`prepare()` can return `PrepareResult`, `PrepareDeferred(reason)`, or
+`PrepareFailed(reason)`. Use `PrepareDeferred` when a separately managed job
+is still preparing required inputs. The serving worker leaves the same run
+queued in prepare and checks it again after the configured reclaim interval.
+Keep the hook short and make repeated calls idempotent. Use `PrepareFailed`
+for a terminal prerequisite failure, such as an input deadline expiring. The
+results stage records the failure reason. Synchronous direct and development
+runners report either outcome immediately.
 
 The runtime maps `PrepareResult.inputs` into the internal run envelope and
 passes the remaining fields to later framework stages.

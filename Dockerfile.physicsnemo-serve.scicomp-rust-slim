@@ -263,13 +263,14 @@ RUN export PIP_CONSTRAINT="$PHYSICSNEMO_SERVE_VENV/torch-constraints.txt" && \
     natten==0.21.5+torch2100cu130 -f https://whl.natten.org && \
     "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
     redis 'pydantic>=2.0.0' boto3 s3fs python-dotenv aiofiles httpx \
-    "earth2studio[dlwp,fcn,fcn3,stormcast,stormscope,perturbation,data]==0.20.0" \
+    "earth2studio[dlwp,fcn,fcn3,stormcast,stormscope,perturbation,data,aurora]==0.20.0" \
+    "microsoft-aurora==2.0.1" \
     "nvidia-physicsnemo==2.2.2" \
     "warp-lang==1.15.0" \
     "git+https://github.com/NVIDIA/makani.git@b38fcb2799d7dbc146fa60459f3f9823394a8bf1" \
     cartopy cfgrib "numpy==${PHYSICSNEMO_NUMPY_VERSION}" "scipy==${PHYSICSNEMO_SCIPY_VERSION}" && \
     "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -c \
-        "import earth2grid, natten, numpy, scipy, torch_harmonics; from earth2studio.models.px import FCN3, StormCast, StormScopeGOES; assert numpy.__version__ == '${PHYSICSNEMO_NUMPY_VERSION}', numpy.__version__; assert scipy.__version__ == '${PHYSICSNEMO_SCIPY_VERSION}', scipy.__version__"
+        "import earth2grid, natten, numpy, scipy, torch_harmonics; from aurora import AuroraV1p5Ensemble; from earth2studio.models.px import Aurora1p5Ensemble, FCN3, StormCast, StormScopeGOES; assert numpy.__version__ == '${PHYSICSNEMO_NUMPY_VERSION}', numpy.__version__; assert scipy.__version__ == '${PHYSICSNEMO_SCIPY_VERSION}', scipy.__version__"
 
 # Keep PhysicsNeMo-CFD separate from the Earth2Studio environment. The venv
 # uses the base image's CUDA system libraries and installs its own Python packages.
@@ -435,6 +436,7 @@ COPY plugins/e2s-deterministic /app/plugins/e2s-deterministic
 COPY plugins/e2s-deterministic-fcn /app/plugins/e2s-deterministic-fcn
 COPY plugins/e2s-diagnostic /app/plugins/e2s-diagnostic
 COPY plugins/e2s-ensemble /app/plugins/e2s-ensemble
+COPY plugins/e2s-aurora1p5-ensemble /app/plugins/e2s-aurora1p5-ensemble
 COPY plugins/e2s-example-user /app/plugins/e2s-example-user
 COPY plugins/e2s-foundry-fcn3 /app/plugins/e2s-foundry-fcn3
 COPY plugins/e2s-foundry-fcn3-stormscope-goes /app/plugins/e2s-foundry-fcn3-stormscope-goes

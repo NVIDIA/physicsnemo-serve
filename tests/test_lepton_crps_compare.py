@@ -135,6 +135,51 @@ def test_split_image_reference_accepts_full_image_or_tag_only():
     assert tag_only.image_tag == "v0.1.0"
 
 
+def test_crps_deploy_dry_run_preserves_candidate_digest_and_requests_placement_check(
+    monkeypatch, tmp_path
+):
+    fake_lep = tmp_path / "lep"
+    fake_lep.write_text("#!/bin/sh\nexit 0\n")
+    fake_lep.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    image = "nvcr.io/test-org/image@sha256:" + "a" * 64
+    config = crps_runner.EndpointConfig(
+        label="candidate",
+        source="physicsnemo-serve",
+        service="rust",
+        image=image,
+        workflow="earth2-ensemble-fanout",
+        endpoint_name="test-endpoint",
+    )
+    original = crps_runner.run_streaming
+
+    def run_streaming(cmd, **kwargs):
+        assert "--fail-on-unplaced" in cmd
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(crps_runner, "run_streaming", run_streaming)
+    crps_runner.deploy_endpoint(
+        config=config,
+        workspace_id="workspace",
+        workspace_token="workspace-token",
+        workspace_url=None,
+        endpoint_token="endpoint-token",
+        nfs_path="/shared/crps",
+        mount_target="/outputs",
+        lustre_storage="lustre",
+        node_group="group",
+        resource_shape="gpu.2xh100-sxm",
+        pull_secret="pull-secret",
+        container_env={},
+        dry_run=True,
+        artifact_dir=tmp_path,
+    )
+
+    output = (tmp_path / "candidate-deploy.log").read_text()
+    assert f"--container-image {image}" in output
+    assert "--resource-shape gpu.2xh100-sxm" in output
+
+
 def test_default_compare_endpoint_name_is_meaningful_and_valid():
     baseline = default_compare_endpoint_name("base", "earth2studio", "20260527abcdef")
     candidate = default_compare_endpoint_name(

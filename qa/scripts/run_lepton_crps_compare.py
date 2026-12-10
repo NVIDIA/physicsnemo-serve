@@ -217,6 +217,7 @@ def deploy_endpoint(
         config.source,
         "--skip-build",
         "--skip-push",
+        "--fail-on-unplaced",
         "--image-tag",
         image.image_tag,
         "--workspace-id",

@@ -79,6 +79,7 @@ SKIP_BUILD=0
 SKIP_PUSH=0
 WAIT_FOR_READY=1
 READY_TIMEOUT_SECONDS=600
+FAIL_ON_UNPLACED=0
 DRY_RUN=0
 
 CLONE_CACHE_DIR="${CLONE_CACHE_DIR:-${HOME}/.cache/lepton-deploy}"
@@ -140,6 +141,7 @@ Flow:
   --skip-build                                     Skip build step
   --skip-push                                      Skip docker push
   --no-wait                                        Don't poll for Ready
+  --fail-on-unplaced                               Fail after the Ready wait if Lepton confirms the replica is unscheduled
   --dry-run                                        Print commands without executing
   -h, --help                                       Show this help
 
@@ -190,6 +192,7 @@ while [[ $# -gt 0 ]]; do
         --skip-build) SKIP_BUILD=1; shift ;;
         --skip-push) SKIP_PUSH=1; shift ;;
         --no-wait) WAIT_FOR_READY=0; shift ;;
+        --fail-on-unplaced) FAIL_ON_UNPLACED=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -523,10 +526,12 @@ fi
 # ---------------------------------------------------------------------------
 # Wait for ready
 
+placement_wait_expired=0
 if [[ "$WAIT_FOR_READY" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
     echo "==> Waiting for endpoint Ready (up to ${READY_TIMEOUT_SECONDS}s)"
     end_time=$(( $(date +%s) + READY_TIMEOUT_SECONDS ))
     last_summary=""
+    placement_wait_expired=1
     while [[ $(date +%s) -lt $end_time ]]; do
         # lep v0.27 uses `lep endpoint status -n NAME`. No -j flag; parse the
         # human-readable output.
@@ -537,6 +542,7 @@ if [[ "$WAIT_FOR_READY" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
             last_summary="$summary"
         fi
         if printf '%s\n' "$status_out" | grep -qiE '^[[:space:]]*State:.*(Ready|Running)'; then
+            placement_wait_expired=0
             break
         fi
         sleep 15
@@ -546,11 +552,32 @@ fi
 # ---------------------------------------------------------------------------
 # Final summary
 
+confirmed_unplaced() {
+    local status="$1" messages
+    grep -qiE '^[[:space:]]*State:[[:space:]]*(LeptonDeploymentState\.)?Starting[[:space:]]*$' <<<"$status" || return 1
+    grep -qiE '^[[:space:]]*0 out of 1 replicas ready\.[[:space:]]*$' <<<"$status" || return 1
+    # Use the current replica table. Lepton can append historical terminations.
+    # Rich can wrap a replica message across several table rows.
+    messages="$(awk '
+        /^[[:space:]]*Replicas List:[[:space:]]*$/ { current = 1; next }
+        current && /^[[:space:]]*0 out of 1 replicas ready\.[[:space:]]*$/ { exit }
+        current
+    ' <<<"$status" | sed -E 's/^.*│([^│]*)│[[:space:]]*$/\1/; s/^[[:space:]]+//; s/[[:space:]]+$//' | tr '\n' ' ')"
+    # The diagnostic is ASCII. BSD grep can miss the backreference in a UTF-8 table.
+    LC_ALL=C grep -qiE 'no available nodes for any of the replicas|(^|[[:space:]])([1-9][0-9]*)/\2[[:space:]]+node\(s\)[[:space:]]+unassignable' <<<"$messages"
+}
+
 if [[ "$DRY_RUN" -eq 0 ]]; then
     # Show the full endpoint status so the user gets the URL and any errors.
     echo "==> Final endpoint status:"
-    lep endpoint status -n "$LEPTON_ENDPOINT_NAME" 2>&1 | sed 's/^/    /' || true
-    URL="$(lep endpoint status -n "$LEPTON_ENDPOINT_NAME" 2>&1 | grep -iE '^[[:space:]]*Endpoint[[:space:]]*[:=]' | head -1 | sed -E 's/^[[:space:]]*Endpoint[[:space:]]*[:=][[:space:]]*//' | tr -d '\r' || true)"
+    final_status_code=0
+    final_status="$(lep endpoint status -n "$LEPTON_ENDPOINT_NAME" 2>&1)" || final_status_code=$?
+    sed 's/^/    /' <<<"$final_status"
+    if [[ "$FAIL_ON_UNPLACED" -eq 1 && "$placement_wait_expired" -eq 1 && "$final_status_code" -eq 0 ]] && confirmed_unplaced "$final_status"; then
+        echo "Error: Lepton could not place endpoint $LEPTON_ENDPOINT_NAME within ${READY_TIMEOUT_SECONDS}s" >&2
+        exit 1
+    fi
+    URL="$(grep -im1 -E '^[[:space:]]*Endpoint[[:space:]]*[:=]' <<<"$final_status" | sed -E 's/^[[:space:]]*Endpoint[[:space:]]*[:=][[:space:]]*//' | tr -d '\r' || true)"
     # lep v0.44+ doesn't print an "Endpoint:" URL line; construct it from
     # the known pattern: https://{workspace-id}-{endpoint-name}.xenon.lepton.run
     if [[ -z "$URL" ]]; then

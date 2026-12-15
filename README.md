@@ -20,7 +20,7 @@ Choose a cloud service or embedded library:
 
 | Deployment mode | Best for | Entry point |
 | --- | --- | --- |
-| **Cloud service** | Serving inference through REST APIs with orchestration and GPU workers | [Cloud service deployment guide](docs/inference-service-user-guide.md) |
+| **Cloud service** | Serving inference through REST APIs with orchestration and GPU workers | [Cloud service deployment guide](docs/lepton-deployment.md) |
 | **Embedded library** | Loading compiled models directly from application code through the C++ API | [Native inference guide](native-inference/README.md) |
 
 For the cloud service, build the service container:

@@ -1,8 +1,8 @@
 # PhysicsNeMo-Serve
 
-PhysicsNeMo-Serve is a GPU inference server for scientific AI, with a native SDK for embedded inference. It supports weather models and computer-aided engineering (CAE) workflows, enabling deployment as a cloud service or embedded library.
+PhysicsNeMo-Serve is a GPU inference Service for Physics AI, In addition to native SDK for embedded inference. It supports weather models and computer-aided engineering (CAE/CFD) workflows, enabling deployment as a cloud service or embedded library.
 
-The server runs Python inference workflows as a **cloud service**, with multi-GPU scheduling, distributed workers, and optional publication of results to cloud storage. Clients can discover workflows, submit inference requests, track execution, and retrieve outputs through a common API.
+The Service runs Python inference workflows as a **cloud service**, with multi-GPU scheduling, distributed workers, and optional publication of results to cloud storage. Clients can discover workflows, submit inference requests, track execution, and retrieve outputs through a common API.
 
 Companion tools help developers build and package applications, export supported models for native inference, and integrate the C++ Inference SDK as an **embedded library**. Choose a **cloud service or embedded library** to match how your application consumes inference.
 

@@ -1,35 +1,42 @@
 # PhysicsNeMo-Serve
 
-PhysicsNeMo-Serve is a Rust-based serving package for MLOps engineers that turns supported PhysicsNeMo inference pipelines into production-ready GPU services, delivering a shorter checkpoint-to-endpoint path with backend-aware deployment support.
+PhysicsNeMo-Serve is a GPU inference server for scientific AI, with a native SDK for embedded inference. It supports weather models and computer-aided engineering (CAE) workflows, enabling deployment as a cloud service or embedded library.
 
-It implements a manifest-driven inference service for Python plugins, with Rust handling orchestration, scheduling, artifact serving, and result persistence.
+The server runs Python inference workflows as a **cloud service**, with multi-GPU scheduling, distributed workers, and optional publication of results to cloud storage. Clients can discover workflows, submit inference requests, track execution, and retrieve outputs through a common API.
 
-It reduces the friction between trained model checkpoints and production inference by giving teams a structured path for export, backend selection, and deployment, especially in NVIDIA GPU environments.
+Companion tools help developers build and package applications, export supported models for native inference, and integrate the C++ Inference SDK as an **embedded library**. Choose a **cloud service or embedded library** to match how your application consumes inference.
 
 ## Core Functionality
 
-- Write Python workflows with YAML configuration plugins that execute via a fast Rust orchestration framework.
-- Workflows are exposed as REST APIs allowing the user to submit inference requests, check the status, and upload results to object storage.
-- Deploy inference pipelines using Lepton.AI or other frameworks.
-- Support multi-GPU, distributed inference, and multi-instance deployment options.
-- Provide Rust Zarr I/O optimized backend options to speed up inference.
+- **Serve inference through REST APIs.** Discover workflows, inspect request schemas and readiness, submit runs, and retrieve status and results.
+- **Coordinate GPU execution.** Schedule Python workflows across GPU workers, with distributed execution and multi-instance deployment options.
+- **Manage inference outputs.** Serve result artifacts and optionally publish them to S3-compatible storage or Azure Blob Storage, with a Rust-backed Zarr I/O option for Earth2Studio workflows.
+- **Develop and package applications.** Use the `pnms` CLI to initialize, check, build, run, and serve Python or C++ applications.
+- **Build for embedded inference.** Export supported models with Model Builder and load compiled model packages through the C++ Inference SDK as an embedded library.
 
 ## Quick Start
 
-Build the service container:
+Choose a cloud service or embedded library:
+
+| Deployment mode | Best for | Entry point |
+| --- | --- | --- |
+| **Cloud service** | Serving inference through REST APIs with orchestration and GPU workers | [Cloud service deployment guide](docs/inference-service-user-guide.md) |
+| **Embedded library** | Loading compiled models directly from application code through the C++ API | [Native inference guide](native-inference/README.md) |
+
+For the cloud service, build the service container:
 
 ```bash
 docker build -f Dockerfile.physicsnemo-serve.runtime-base -t physicsnemo-serve-runtime-base .
 docker build -f Dockerfile.physicsnemo-serve.scicomp-rust-slim -t physicsnemo-serve .
 ```
 
-Then choose your path:
+Additional getting-started paths:
 
 - **Develop and package a Python or C++ application** — use the common [`pnms` CLI](application-cli/README.md) for init, check, build, run and serve. Native local builds and inference work in a GPU-node venv without Docker or Lepton; release-image packaging uses Docker.
 - **Export a model for native inference** — see [PhysicsNeMo Model Builder and C++ Inference SDK](native-inference/README.md) for the development builder, model packages and standalone C++ SDK.
-- **Use a deployed service** — see [onboarding.md](docs/onboarding.md) for REST API examples (list workflows, submit runs, fetch results)
+- **Use a cloud service** — see [onboarding.md](docs/onboarding.md) for REST API examples (list workflows, submit runs, fetch results)
 - **Author a new plugin** — see [plugin-authoring-guide.md](docs/plugin-authoring-guide.md) for layout, hooks, and local validation
-- **Understand the full service** — see [inference-service-user-guide.md](docs/inference-service-user-guide.md) for architecture, configuration, and deployment (including Lepton.AI)
+- **Understand the cloud service** — see [inference-service-user-guide.md](docs/inference-service-user-guide.md) for architecture, configuration, and cloud service deployment (including Lepton.AI)
 
 ## Core Pieces
 
@@ -75,7 +82,7 @@ for runtime assembly and packaging instructions.
 
 The existing `inference_server`, distributed `worker-runtime`, Redis
 configuration, Dockerfiles, and Python inference worker remain supported for
-the full service deployment.
+cloud service deployment.
 
 ## Cloud Output Publication
 
@@ -168,18 +175,14 @@ See [docs/README.md](docs/README.md) for the full documentation index. Start wit
 
 - [onboarding.md](docs/onboarding.md) — shortest entry point for service consumers and plugin authors
 - [plugin-authoring-guide.md](docs/plugin-authoring-guide.md) — plugin layout, hooks, and local validation
-- [inference-service-user-guide.md](docs/inference-service-user-guide.md) — architecture, configuration, and deployment (including Lepton.AI)
+- [inference-service-user-guide.md](docs/inference-service-user-guide.md) — architecture, configuration, and cloud service deployment (including Lepton.AI)
 
 ## Upcoming Changes & Roadmap
 
 We are continuously improving `physicsnemo-serve`. Here is what we're currently working on and what's coming next:
 
-### In Progress
-- [x] **Batch & Fanout Hints Migration:** Batch & Ensemble Fanout Hints Migration: Moving batch and fanout hints into the scheduler to distribute requests across multiple ensemble members for aggregated predictions, establishing the scheduler as the single source of truth for request orchestration and resource optimization.
-- [x] **Fanout Request Batching:** Native batching support (Ensemble use cases) for fanout requests to improve compute efficiency.
 
 ### Planned Features
-- [ ] **Priority Queue:** Replacing the current FIFO scheduler queue with a Priority Queue to better support latency-sensitive requests.
 - [ ] **Request Fusion for Weather Models:** Fuse batched weather-model requests with the same forecast start timestamp and data source to minimize execution overhead and improve compute efficiency.
 - [ ] **Intelligent GPU Selection:** Upgrading GPU selection strategy beyond simple Round-Robin to dynamic, load-aware routing.
 

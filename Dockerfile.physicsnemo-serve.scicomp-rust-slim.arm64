@@ -1,0 +1,551 @@
+# syntax=docker/dockerfile:1.4
+# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Multi-stage build using cargo-chef for optimal dependency caching
+# - Stage 1 (chef): Install shared Rust build tooling
+# - Stage 2 (planner): Generate dependency recipe from Cargo.toml/lock
+# - Stage 3 (builder): Cook dependencies (cached), then build binaries
+# - Stage 4 (runtime): Minimal image with binaries + Python wheel
+#
+# Experimental Grace Blackwell ARM64 build. See docs/arm64-image.md.
+# Build the ARM64 runtime base first, then:
+# docker buildx build --platform linux/arm64 --load \
+#   -f Dockerfile.physicsnemo-serve.scicomp-rust-slim.arm64 \
+#   -t physicsnemo-serve:arm64 .
+# AIFS2ENS requires the qualified NGC environment and is unsupported here.
+
+# =============================================================================
+# Stage 1: Chef - Shared Rust build tooling
+# =============================================================================
+ARG PHYSICSNEMO_SERVE_RUNTIME_BASE_IMAGE=physicsnemo-serve-runtime-base:arm64
+ARG PHYSICSNEMO_SERVE_BUILD_BASE_IMAGE=ubuntu:24.04
+FROM ${PHYSICSNEMO_SERVE_BUILD_BASE_IMAGE} AS chef
+ARG TARGETARCH
+RUN test "${TARGETARCH}" = arm64
+WORKDIR /src
+
+COPY .cargo/config.toml .cargo/config.toml
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG RUSTUP_VERSION=1.28.2
+ARG RUST_TOOLCHAIN=1.94.1
+
+ENV RUSTUP_HOME="/usr/local/rustup" \
+    CARGO_HOME="/usr/local/cargo" \
+    RUSTUP_AARCH64_SHA256="e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c" \
+    PATH="/usr/local/cargo/bin:${PATH}"
+
+RUN apt-get update -o Acquire::Retries=3 \
+ && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    curl \
+    pkg-config \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
+
+RUN rustup_target="aarch64-unknown-linux-gnu" \
+ && rustup_url="https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rustup_target}/rustup-init" \
+ && curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+    --connect-timeout 20 --max-time 120 --retry 2 \
+    --output /tmp/rustup-init "${rustup_url}" \
+ && actual_sha256="$(sha256sum /tmp/rustup-init | awk '{ print $1 }')" \
+ && test "${actual_sha256}" = "${RUSTUP_AARCH64_SHA256}" \
+ && chmod +x /tmp/rustup-init \
+ && /tmp/rustup-init -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+ && rm -f /tmp/rustup-init
+
+# Install cargo-chef
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install cargo-chef --locked
+
+# =============================================================================
+# Stage 2: Planner - Generate cargo-chef recipe
+# =============================================================================
+FROM chef AS planner
+
+# Copy workspace manifests.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/inference_server/Cargo.toml ./crates/inference_server/
+COPY crates/physicsnemo-serve-cmd/Cargo.toml ./crates/physicsnemo-serve-cmd/
+COPY crates/scicomp-rq/Cargo.toml ./crates/scicomp-rq/
+COPY crates/worker-runtime/Cargo.toml ./crates/worker-runtime/
+COPY crates/native-worker/Cargo.toml ./crates/native-worker/
+COPY crates/e2s_zarr_io/Cargo.toml ./crates/e2s_zarr_io/
+
+# Create minimal source stubs for cargo-chef to analyze
+RUN mkdir -p crates/inference_server/src && echo "fn main() {}" > crates/inference_server/src/main.rs \
+ && mkdir -p crates/physicsnemo-serve-cmd/src \
+ && echo "pub fn dummy() {}" > crates/physicsnemo-serve-cmd/src/lib.rs \
+ && echo "fn main() {}" > crates/physicsnemo-serve-cmd/src/main.rs \
+ && echo "fn main() {}" > crates/physicsnemo-serve-cmd/src/runtime_installer_main.rs \
+ && mkdir -p crates/scicomp-rq/src && echo "pub fn dummy() {}" > crates/scicomp-rq/src/lib.rs \
+ && mkdir -p crates/scicomp-rq/benches && echo "fn main() {}" > crates/scicomp-rq/benches/redis_utils_parser.rs \
+ && mkdir -p crates/worker-runtime/src && echo "fn main() {}" > crates/worker-runtime/src/main.rs \
+ && mkdir -p crates/native-worker/src && echo "pub fn dummy() {}" > crates/native-worker/src/lib.rs \
+ && echo "fn main() {}" > crates/native-worker/src/main.rs \
+ && echo "fn main() {}" > crates/native-worker/build.rs \
+ && mkdir -p crates/e2s_zarr_io/src && echo "pub fn dummy() {}" > crates/e2s_zarr_io/src/lib.rs \
+ && mkdir -p crates/e2s_zarr_io/benches && echo "fn main() {}" > crates/e2s_zarr_io/benches/buffer_pool_latency.rs \
+ && echo "fn main() {}" > crates/e2s_zarr_io/benches/write_copy_barrier_latency.rs \
+ && echo "fn main() {}" > crates/e2s_zarr_io/benches/add_array_latency.rs
+
+# Generate recipe.json (dependency graph for caching)
+RUN cargo chef prepare --recipe-path recipe.json
+
+# =============================================================================
+# Stage 3: Builder - Cook dependencies, then build binaries
+# =============================================================================
+FROM chef AS builder
+
+# Optimize Rust compilation
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
+    CARGO_INCREMENTAL=0
+
+# Install build dependencies: Python headers for PyO3, CMake for aws-lc-sys,
+# and OpenSSL headers for inference_server's native-tls dependency.
+RUN apt-get clean \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
+ && find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) -print0 | xargs -0 sed -i \
+    -e 's|http://deb.debian.org|https://deb.debian.org|g' \
+    -e 's|http://security.debian.org|https://security.debian.org|g' \
+    -e 's|http://archive.ubuntu.com|https://archive.ubuntu.com|g' \
+    -e 's|http://security.ubuntu.com|https://security.ubuntu.com|g' \
+ && apt-get update -o Acquire::Retries=3 \
+ && apt-get install -y --no-install-recommends \
+    python3-dev cmake libssl-dev curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
+ && curl -fL --connect-timeout 20 --max-time 120 --retry 2 https://github.com/mozilla/sccache/releases/download/v0.8.2/sccache-v0.8.2-aarch64-unknown-linux-musl.tar.gz | tar xz -C /tmp \
+ && mv /tmp/sccache-v0.8.2-aarch64-unknown-linux-musl/sccache /usr/local/bin/ \
+ && curl -fL --connect-timeout 20 --max-time 120 --retry 2 https://github.com/PyO3/maturin/releases/download/v1.8.3/maturin-aarch64-unknown-linux-musl.tar.gz | tar xz -C /usr/local/bin/
+
+# Set sccache as the Rust compiler wrapper.
+# Pass --build-arg SCCACHE_DISABLE=1 to bypass sccache wrapper behavior.
+ARG SCCACHE_DISABLE=0
+ENV RUSTC_WRAPPER=sccache \
+    SCCACHE_DIR=/tmp/sccache \
+    SCCACHE_DISABLE=${SCCACHE_DISABLE}
+
+# Copy recipe from planner stage
+COPY --from=planner /src/recipe.json recipe.json
+
+# Copy workspace manifests (needed for cargo chef cook).
+COPY Cargo.toml Cargo.lock ./
+COPY crates/inference_server/Cargo.toml ./crates/inference_server/
+COPY crates/physicsnemo-serve-cmd/Cargo.toml ./crates/physicsnemo-serve-cmd/
+COPY crates/scicomp-rq/Cargo.toml ./crates/scicomp-rq/
+COPY crates/worker-runtime/Cargo.toml ./crates/worker-runtime/
+COPY crates/native-worker/Cargo.toml ./crates/native-worker/
+COPY crates/e2s_zarr_io/Cargo.toml ./crates/e2s_zarr_io/
+
+# Create minimal source stubs required for manifest parsing during cargo-chef cook.
+RUN mkdir -p crates/inference_server/src && echo "fn main() {}" > crates/inference_server/src/main.rs \
+ && mkdir -p crates/physicsnemo-serve-cmd/src \
+ && echo "pub fn dummy() {}" > crates/physicsnemo-serve-cmd/src/lib.rs \
+ && echo "fn main() {}" > crates/physicsnemo-serve-cmd/src/main.rs \
+ && echo "fn main() {}" > crates/physicsnemo-serve-cmd/src/runtime_installer_main.rs \
+ && mkdir -p crates/scicomp-rq/src && echo "pub fn dummy() {}" > crates/scicomp-rq/src/lib.rs \
+ && mkdir -p crates/scicomp-rq/benches && echo "fn main() {}" > crates/scicomp-rq/benches/redis_utils_parser.rs \
+ && mkdir -p crates/worker-runtime/src && echo "fn main() {}" > crates/worker-runtime/src/main.rs \
+ && mkdir -p crates/native-worker/src && echo "pub fn dummy() {}" > crates/native-worker/src/lib.rs \
+ && echo "fn main() {}" > crates/native-worker/src/main.rs \
+ && echo "fn main() {}" > crates/native-worker/build.rs \
+ && mkdir -p crates/e2s_zarr_io/src && echo "pub fn dummy() {}" > crates/e2s_zarr_io/src/lib.rs \
+ && mkdir -p crates/e2s_zarr_io/benches && echo "fn main() {}" > crates/e2s_zarr_io/benches/buffer_pool_latency.rs \
+ && echo "fn main() {}" > crates/e2s_zarr_io/benches/write_copy_barrier_latency.rs \
+ && echo "fn main() {}" > crates/e2s_zarr_io/benches/add_array_latency.rs
+
+# Cook dependencies for the Rust binaries this image actually ships.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/tmp/sccache \
+    if [ "$SCCACHE_DISABLE" = "1" ]; then unset RUSTC_WRAPPER; fi; \
+    cargo chef cook --release --locked --recipe-path recipe.json \
+        --package inference_server \
+        --package worker-runtime \
+        --package physicsnemo-serve-cmd
+
+# Cook the Python-extension dependency graph separately so maturin rebuilds are
+# mostly limited to scicomp-rq when only local source changes.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/tmp/sccache \
+    if [ "$SCCACHE_DISABLE" = "1" ]; then unset RUSTC_WRAPPER; fi; \
+    cargo chef cook --release --locked --recipe-path recipe.json \
+        --package scicomp-rq \
+        --features python-extension
+
+# Cook e2s_zarr_io's extension dependency graph separately so the upcoming
+# runtime wheel build can reuse cached Rust dependencies.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/tmp/sccache \
+    if [ "$SCCACHE_DISABLE" = "1" ]; then unset RUSTC_WRAPPER; fi; \
+    cargo chef cook --release --locked --recipe-path recipe.json \
+        --package e2s_zarr_io \
+        --features python-extension-module
+
+# Restore the real workspace manifest and lockfile after cargo-chef's synthetic
+# skeleton so the actual build can run with --locked.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/inference_server/Cargo.toml ./crates/inference_server/
+COPY crates/physicsnemo-serve-cmd/Cargo.toml ./crates/physicsnemo-serve-cmd/
+COPY crates/scicomp-rq/Cargo.toml ./crates/scicomp-rq/
+COPY crates/worker-runtime/Cargo.toml ./crates/worker-runtime/
+COPY crates/native-worker/Cargo.toml ./crates/native-worker/
+COPY crates/e2s_zarr_io/Cargo.toml ./crates/e2s_zarr_io/
+
+# Parse the optional native workspace member without building its C++ feature.
+RUN mkdir -p crates/native-worker/src \
+ && echo "pub fn dummy() {}" > crates/native-worker/src/lib.rs \
+ && echo "fn main() {}" > crates/native-worker/src/main.rs \
+ && echo "fn main() {}" > crates/native-worker/build.rs
+
+# Build the Python wheel needed by the shipped execute worker before copying
+# the binary-only crates, so worker-runtime changes do not invalidate this layer.
+COPY crates/scicomp-rq ./crates/scicomp-rq
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/tmp/sccache \
+    cd crates/scicomp-rq && env -u RUSTC_WRAPPER maturin build --release --locked --features python-extension
+
+# Build the Rust-backed Zarr Python extension that will be used by upcoming
+# Earth2Studio output paths.
+COPY crates/e2s_zarr_io ./crates/e2s_zarr_io
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/tmp/sccache \
+    cd crates/e2s_zarr_io && env -u RUSTC_WRAPPER maturin build --release --locked --features python-extension-module
+
+# Copy binary source code after the wheel build to keep rebuilds scoped.
+COPY crates/inference_server ./crates/inference_server
+COPY crates/worker-runtime ./crates/worker-runtime
+COPY crates/e2s_zarr_io ./crates/e2s_zarr_io
+
+# Build binaries (only compiles your code, deps already built)
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/tmp/sccache \
+    if [ "$SCCACHE_DISABLE" = "1" ]; then unset RUSTC_WRAPPER; fi; \
+    cargo build --release --locked \
+        -p inference_server \
+        -p worker-runtime && \
+    if [ "$SCCACHE_DISABLE" != "1" ]; then sccache --show-stats; fi
+
+# PyG does not publish the pinned torch-scatter wheel for ARM64.
+# Use CUDA 12.8 to match the CFD torch wheel, rather than the E2S CUDA 13 compiler.
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS scatter-builder
+ARG TARGETARCH
+ARG TORCH_CUDA_ARCH_LIST=10.0
+ARG MAX_JOBS=4
+ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
+    MAX_JOBS=${MAX_JOBS} \
+    FORCE_CUDA=1
+RUN test "${TARGETARCH}" = arm64 \
+    && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update --error-on=any \
+    && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends \
+        python3-dev python3-venv build-essential ninja-build ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/build
+RUN /opt/build/bin/pip install --upgrade --no-cache-dir pip setuptools wheel \
+    && /opt/build/bin/pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cu128 torch==2.10.0+cu128 \
+    && /opt/build/bin/pip wheel --no-cache-dir --no-deps --no-build-isolation \
+        --no-binary=torch-scatter --wheel-dir=/wheels torch-scatter==2.1.2
+
+# Release builds replace this empty stage with the qualified AIFS2ENS fixture context.
+FROM scratch AS aifs2ens-fixtures
+
+# =============================================================================
+# Stage 4: Runtime - Public ARM64 CUDA base + stable PyTorch
+# =============================================================================
+FROM ${PHYSICSNEMO_SERVE_RUNTIME_BASE_IMAGE} AS runtime
+WORKDIR /app
+
+ARG E2G_HASH=11dcf1b0787a7eb6a8497a3a5a5e1fdcc31232d3
+ARG PHYSICSNEMO_CFD_COMMIT=921f14dc2ac14c04aabffaba3290deb792379dd8
+ARG PHYSICSNEMO_CFD_VERSION=0.0.2
+ARG PHYSICSNEMO_VERSION=2.1.1
+ARG PHYSICSNEMO_CFD_TORCH_VERSION=2.10.0+cu128
+ARG PHYSICSNEMO_CFD_TORCHVISION_VERSION=0.25.0+cu128
+ARG PHYSICSNEMO_CFD_TORCH_SCATTER_VERSION=2.1.2
+ARG PHYSICSNEMO_NUMPY_VERSION=2.2.6
+ARG PHYSICSNEMO_SCIPY_VERSION=1.18.0
+ARG PHYSICSNEMO_SERVE_BUILD_AIFS2ENS=0
+RUN test "${PHYSICSNEMO_SERVE_BUILD_AIFS2ENS}" = 0 || \
+    (echo "AIFS2ENS is not qualified for this public CUDA ARM64 base" >&2; exit 1)
+COPY --from=scatter-builder /wheels/ /opt/torch-scatter-wheels/
+
+ENV PHYSICSNEMO_CFD_VENV=/opt/physicsnemo-cfd-venv \
+    PHYSICSNEMO_CFD_PYTHON_EXECUTABLE=/opt/physicsnemo-cfd-venv/bin/python \
+    PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE=/opt/aifs2ens-venv/bin/python
+
+# The runtime base image owns the Python venv contract.
+RUN test -x "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE"
+
+# Install third-party runtime dependencies before copying the repo-local wheel
+# so Rust/Python binding changes do not invalidate this heavy layer.
+# Keep the CUDA 12 Warp wheel used by the external runtime for R570 compatibility.
+RUN export PIP_CONSTRAINT="$PHYSICSNEMO_SERVE_VENV/torch-constraints.txt" && \
+    "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -m pip install --no-cache-dir --no-build-isolation \
+    "earth2grid @ git+https://github.com/NVlabs/earth2grid@${E2G_HASH}" && \
+    "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+    natten==0.21.5+torch2100cu130 -f https://whl.natten.org && \
+    "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+    redis 'pydantic>=2.0.0' boto3 s3fs python-dotenv aiofiles httpx \
+    "earth2studio[dlwp,fcn,fcn3,stormcast,stormscope,perturbation,data,aurora]==0.20.0" \
+    "microsoft-aurora==2.0.1" \
+    "nvidia-physicsnemo==2.2.2" \
+    "warp-lang==1.15.0" \
+    "git+https://github.com/NVIDIA/makani.git@b38fcb2799d7dbc146fa60459f3f9823394a8bf1" \
+    cartopy cfgrib "numpy==${PHYSICSNEMO_NUMPY_VERSION}" "scipy==${PHYSICSNEMO_SCIPY_VERSION}" && \
+    "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -c \
+        "import earth2grid, natten, numpy, scipy, torch_harmonics; from aurora import AuroraV1p5Ensemble; from earth2studio.models.px import Aurora1p5Ensemble, FCN3, StormCast, StormScopeGOES; assert numpy.__version__ == '${PHYSICSNEMO_NUMPY_VERSION}', numpy.__version__; assert scipy.__version__ == '${PHYSICSNEMO_SCIPY_VERSION}', scipy.__version__"
+
+# Keep PhysicsNeMo-CFD separate from the Earth2Studio environment. The venv
+# uses the base image's CUDA system libraries and installs its own Python packages.
+RUN test "$(python3.12 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" = "3.12" \
+    && python3.12 -m venv "$PHYSICSNEMO_CFD_VENV" \
+    && env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install \
+        --no-cache-dir --upgrade pip setuptools wheel
+
+# PhysicsNeMo 2.1.1 requires the final PyTorch 2.10 release. Install the CUDA
+# 12.8 wheel into the CFD venv to match the binary-mode runtime for numerical
+# parity. The E2S venv above uses cu130; CFD uses cu128 intentionally.
+# Use PhysicsNeMo's cu12 extra as the compatibility boundary for RAPIDS and
+# CuPy, then layer the CFD GPU/HF extras on top.
+RUN env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install \
+        --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 \
+        "torch==${PHYSICSNEMO_CFD_TORCH_VERSION}" \
+        "torchvision==${PHYSICSNEMO_CFD_TORCHVISION_VERSION}" \
+    && printf 'torch==%s\ntorchvision==%s\nnumpy==%s\nscipy==%s\n' \
+        "${PHYSICSNEMO_CFD_TORCH_VERSION}" \
+        "${PHYSICSNEMO_CFD_TORCHVISION_VERSION}" \
+        "${PHYSICSNEMO_NUMPY_VERSION}" \
+        "${PHYSICSNEMO_SCIPY_VERSION}" \
+        > /tmp/physicsnemo-cfd-constraints.txt \
+    && env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+        "numpy==${PHYSICSNEMO_NUMPY_VERSION}" \
+        "scipy==${PHYSICSNEMO_SCIPY_VERSION}" \
+        redis 'pydantic>=2.0.0' 'hiredis>=2.0.0' python-dotenv aiofiles \
+        'jsonschema>=4.26.0' \
+    && env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+        --constraint /tmp/physicsnemo-cfd-constraints.txt \
+        --extra-index-url https://pypi.nvidia.com \
+        "nvidia-physicsnemo[cu12]==${PHYSICSNEMO_VERSION}" \
+        "nvidia-physicsnemo-cfd[evaluation-hf] @ git+https://github.com/NVIDIA/physicsnemo-cfd.git@${PHYSICSNEMO_CFD_COMMIT}" \
+    && env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+        --no-index \
+        --find-links /opt/torch-scatter-wheels \
+        "torch-scatter==${PHYSICSNEMO_CFD_TORCH_SCATTER_VERSION}" \
+    && env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+        'numpy==2.2.6' 'scipy==1.18.0' 'torch-geometric==2.8.0.post1'
+# Verify the native payload before correcting a mislabeled platform tag.
+RUN "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" - <<'PYTHON'
+from importlib.metadata import distribution
+import platform, re
+d = distribution("nvidia-cusparselt-cu12")
+w = next(f.locate() for f in d.files if str(f).endswith(".dist-info/WHEEL"))
+print(w.read_text())
+libs = [f.locate() for f in d.files if "libcusparseLt.so" in f.name]
+assert libs and platform.machine()=="aarch64" and d.version=="0.7.1"
+for lib in libs:
+    with lib.open("rb") as stream:
+        header = stream.read(20)
+    assert header[:6]==bytes.fromhex("7f454c460201") and header[18:]==bytes.fromhex("b700"), lib
+    print(lib, "verified ELF AArch64")
+w.write_text(re.sub(r"(?m)^Tag: py3-none-manylinux2014_sbsa$", "Tag: py3-none-manylinux2014_aarch64", w.read_text()))
+PYTHON
+RUN "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip check
+
+# Fail the image build if the requested source revision, versions, Python ABI,
+# or either optional dependency family was not installed into the CFD venv.
+RUN "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" - \
+        "$PHYSICSNEMO_VERSION" \
+        "$PHYSICSNEMO_CFD_VERSION" \
+        "$PHYSICSNEMO_CFD_COMMIT" \
+        "$PHYSICSNEMO_CFD_TORCH_VERSION" \
+        "$PHYSICSNEMO_CFD_TORCHVISION_VERSION" \
+        "$PHYSICSNEMO_CFD_TORCH_SCATTER_VERSION" \
+        "$PHYSICSNEMO_NUMPY_VERSION" \
+        "$PHYSICSNEMO_SCIPY_VERSION" <<'PY'
+import importlib.metadata
+import importlib.util
+import json
+import sys
+
+import huggingface_hub
+import numpy
+import physicsnemo
+import physicsnemo.cfd
+import scipy
+import torch
+import torch_geometric
+import torch_scatter
+from packaging.version import Version
+
+(
+    expected_physicsnemo,
+    expected_cfd,
+    expected_commit,
+    expected_torch,
+    expected_torchvision,
+    expected_torch_scatter,
+    expected_numpy,
+    expected_scipy,
+) = sys.argv[1:]
+assert sys.version_info[:2] == (3, 12), sys.version
+assert physicsnemo.__version__ == expected_physicsnemo
+assert physicsnemo.cfd.__version__ == expected_cfd
+assert torch.__version__ == expected_torch
+assert importlib.metadata.version("torchvision") == expected_torchvision
+assert importlib.metadata.version("torch-scatter") == expected_torch_scatter
+assert numpy.__version__ == expected_numpy
+assert scipy.__version__ == expected_scipy
+assert torch.version.cuda == "12.8"
+
+distribution = importlib.metadata.distribution("nvidia-physicsnemo-cfd")
+direct_url_text = distribution.read_text("direct_url.json")
+assert direct_url_text is not None
+direct_url = json.loads(direct_url_text)
+assert direct_url["vcs_info"]["commit_id"] == expected_commit
+for package, module in (
+    ("huggingface-hub", "huggingface_hub"),
+    ("torch-geometric", "torch_geometric"),
+    ("torch-scatter", "torch_scatter"),
+):
+    assert importlib.metadata.version(package)
+    assert importlib.util.find_spec(module) is not None
+PY
+
+# The release pipeline enables AIFS2ENS on its qualified NGC base.
+# Custom runtime bases can continue building without the NGC-only stack.
+RUN --mount=type=bind,source=qa/plugins/earth2-aifs2ens/h100-runtime-additions.lock,target=/tmp/aifs2ens-runtime-additions.lock <<'SH'
+set -e
+case "$PHYSICSNEMO_SERVE_BUILD_AIFS2ENS" in
+    0) exit 0 ;;
+    1) ;;
+    *) echo "PHYSICSNEMO_SERVE_BUILD_AIFS2ENS must be 0 or 1" >&2; exit 1 ;;
+esac
+python3.12 -m venv --system-site-packages /opt/aifs2ens-venv
+env -u PIP_CONSTRAINT "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -m pip install --no-cache-dir \
+    pyyaml==6.0.3 pydantic==2.12.5 redis==7.2.0 hiredis==3.3.0 \
+    aiofiles==25.1.0 httpx==0.28.1 huggingface-hub==1.4.1 jsonschema==4.26.0
+env -u PIP_CONSTRAINT "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -m pip install \
+    --no-cache-dir --no-deps -r /tmp/aifs2ens-runtime-additions.lock
+
+"$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" - <<'PY'
+import json
+from importlib.metadata import distribution, version
+
+import torch
+import flash_attn
+from earth2studio.models.px import AIFS2ENS
+
+source = json.loads(distribution("earth2studio").read_text("direct_url.json"))
+assert source["vcs_info"]["commit_id"] == "f8af4030cfd43ec79bf4c0cf6c23463a87bfef97", source
+assert version("anemoi-models") == "0.11.2"
+assert torch.__version__ == "2.10.0a0+a36e1d39eb.nv26.01.42222806", torch.__version__
+assert torch.version.cuda == "13.1", torch.version.cuda
+assert version("flash-attn") == "2.7.4.post1+nv26.1.42222806", flash_attn.__version__
+assert AIFS2ENS.__name__ == "AIFS2ENS"
+PY
+SH
+
+# Copy local Python wheels after the third-party dependency layers so wheel
+# changes do not force a rebuild of torch-harmonics and Earth2Studio extras.
+COPY --from=builder /src/target/wheels/*.whl /tmp/wheels/
+RUN "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" -m pip install --no-cache-dir /tmp/wheels/*.whl \
+    && env -u PIP_CONSTRAINT "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -m pip install --no-cache-dir /tmp/wheels/*.whl \
+    && "$PHYSICSNEMO_CFD_PYTHON_EXECUTABLE" -c "import scicomp_rq" \
+    && if [ "$PHYSICSNEMO_SERVE_BUILD_AIFS2ENS" = "1" ]; then \
+        "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -m pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
+        && "$PHYSICSNEMO_AIFS2ENS_PYTHON_EXECUTABLE" -c "import e2s_zarr_io, scicomp_rq"; \
+    fi \
+    && mkdir -p /app/bin /app/config /app/plugins /outputs/.cache/physicsnemo-cfd/models
+
+# Copy Rust binaries after the heavy Python dependency layers so binary-only
+# rebuilds do not invalidate torch-harmonics or Earth2Studio installs.
+COPY --from=builder /src/target/release/inference_server /app/bin/inference-server
+COPY --from=builder /src/target/release/worker-runtime /app/bin/
+
+# Copy profiles
+COPY crates/worker-runtime/config/profiles.json /app/config/profiles.json
+
+# Copy current production plugins and repo-local assets used by them.
+COPY plugins/earth2-deterministic /app/plugins/earth2-deterministic
+COPY plugins/earth2-deterministic-batch /app/plugins/earth2-deterministic-batch
+COPY plugins/earth2-ensemble /app/plugins/earth2-ensemble
+COPY plugins/earth2-ensemble-fanout /app/plugins/earth2-ensemble-fanout
+COPY plugins/e2s-deterministic-earth2 /app/plugins/e2s-deterministic-earth2
+COPY plugins/e2s-deterministic /app/plugins/e2s-deterministic
+COPY plugins/e2s-deterministic-fcn /app/plugins/e2s-deterministic-fcn
+COPY plugins/e2s-diagnostic /app/plugins/e2s-diagnostic
+COPY plugins/e2s-ensemble /app/plugins/e2s-ensemble
+COPY plugins/e2s-aurora1p5-ensemble /app/plugins/e2s-aurora1p5-ensemble
+COPY plugins/e2s-example-user /app/plugins/e2s-example-user
+COPY plugins/e2s-foundry-fcn3 /app/plugins/e2s-foundry-fcn3
+COPY plugins/e2s-foundry-fcn3-stormscope-goes /app/plugins/e2s-foundry-fcn3-stormscope-goes
+COPY plugins/e2s-stormcast-fcn3 /app/plugins/e2s-stormcast-fcn3
+COPY plugins/physicsnemo-cfd-surface-benchmark /app/plugins/physicsnemo-cfd-surface-benchmark
+
+# Model checkpoints and other cached runtime artifacts.
+# The directory ships as an empty stub in git.
+COPY checkpoints /app/checkpoints
+
+# Copy e2s_tools Python package for python_bridge.py (workflow inspection)
+COPY python/e2s_tools /app/python/e2s_tools
+# Copy Earth2Workflow base class used by e2s-* plugins
+COPY python/e2s_workflow.py /app/python/e2s_workflow.py
+# Copy import-light execution primitives shared by PhysicsNeMo-CFD plugins.
+COPY python/physicsnemo_cfd_runtime /app/python/physicsnemo_cfd_runtime
+# Copy the serve-owned per-item batch execution coordinator.
+COPY python/batch_runtime.py /app/python/batch_runtime.py
+
+# Copy entrypoint scripts (supervisor-based process management)
+COPY scripts /app/scripts
+# Keep an explicit copy of runtime role config for clarity.
+COPY scripts/worker_runtime_config.json /app/scripts/worker_runtime_config.json
+RUN --mount=type=bind,source=plugins/earth2-aifs2ens,target=/tmp/aifs2ens-plugin \
+    if [ "$PHYSICSNEMO_SERVE_BUILD_AIFS2ENS" = "1" ]; then \
+        cp -a /tmp/aifs2ens-plugin /app/plugins/earth2-aifs2ens \
+        && "$PHYSICSNEMO_SERVE_PYTHON_EXECUTABLE" /app/scripts/build_aifs2ens_runtime_config.py \
+            /app/scripts/worker_runtime_config.json \
+            /app/plugins/earth2-aifs2ens/plugin.yaml \
+            /app/scripts/worker_runtime_config.aifs2ens.json; \
+    fi
+
+# Keep the archived input contract and invariants separate from writable outputs.
+COPY --from=aifs2ens-fixtures / /opt/aifs2ens-fixture/
+
+# Keep legacy start.sh for backward compatibility (simple mode without supervisor)
+RUN <<'EOF'
+set -e
+chmod +x /app/scripts/*.sh
+rm -rf /tmp/*
+cat > /app/bin/start.sh <<'SCRIPT'
+#!/bin/bash
+set -e
+echo "Starting Redis server..."
+redis-server --daemonize yes --bind 127.0.0.1
+# Wait for Redis to be ready
+until redis-cli ping 2>/dev/null | grep -q PONG; do
+    sleep 0.1
+done
+echo "Redis is ready"
+if [ -x /app/bin/worker-runtime ] && [ -f "${WORKER_RUNTIME_CONFIG:-/app/scripts/worker_runtime_config.json}" ]; then
+    export WORKER_ROLE=scheduler
+    export WORKER_PIPELINE_CONFIG="${WORKER_RUNTIME_CONFIG:-/app/scripts/worker_runtime_config.json}"
+    exec /app/bin/worker-runtime --role scheduler --config-path "$WORKER_PIPELINE_CONFIG" "$@"
+fi
+echo "ERROR: no scheduler binary available (worker-runtime)" >&2
+exit 1
+SCRIPT
+chmod +x /app/bin/start.sh
+EOF
+
+# Use dumb-init for proper signal handling, run entrypoint.sh with supervisor
+ENTRYPOINT ["/usr/bin/dumb-init", "--"]
+CMD ["/app/scripts/entrypoint.sh"]

@@ -22,8 +22,23 @@ env:
 
 jobs:
   docker-publish:
-    name: Build & Push to NGC
-    runs-on: linux-amd64-cpu16
+    name: Build & Push to NGC (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            suffix: ''
+            dockerfile_suffix: ''
+            runner: linux-amd64-cpu16
+          - arch: arm64
+            suffix: '-arm64'
+            dockerfile_suffix: '.arm64'
+            runner: ${{ vars.ARM64_RUNNER || 'linux-arm64-cpu16' }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      BASE_REPO: ${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_RUNTIME_BASE_IMAGE }}
+      IMAGE_REPO: ${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}
     steps:
       - uses: actions/checkout@v4
 
@@ -42,32 +57,43 @@ jobs:
       - name: Log in to NGC registry
         run: echo "${{ secrets.NGC_REGISTRY_PASSWORD }}" | docker login ${{ vars.NGC_REGISTRY }} -u '$oauthtoken' --password-stdin
 
-      - name: Set up Docker Buildx
-        run: docker buildx create --use --name builder
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Select runtime base
+        run: |
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            # The ARM64 CUDA base has a separate lifecycle from NGC PyTorch.
+            echo "BASE_IMAGE=${BASE_REPO}:arm64-${{ hashFiles('Dockerfile.physicsnemo-serve.runtime-base.arm64') }}" >> "$GITHUB_ENV"
+          else
+            echo "BASE_IMAGE=${BASE_REPO}:${RUNTIME_BASE_TAG}" >> "$GITHUB_ENV"
+          fi
 
       - name: Ensure runtime base image exists
         run: |
-          BASE_IMAGE="${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_RUNTIME_BASE_IMAGE }}:${{ env.RUNTIME_BASE_TAG }}"
-          if docker buildx imagetools inspect "${BASE_IMAGE}" >/dev/null 2>&1; then
-            echo "Using existing runtime base image: ${BASE_IMAGE}"
-          else
-            echo "Runtime base image is missing; building ${BASE_IMAGE}"
-            docker buildx build \
-              -f Dockerfile.physicsnemo-serve.runtime-base \
-              --build-arg PYTORCH_BASE_IMAGE=${{ env.PYTORCH_BASE_IMAGE }} \
-              -t "${BASE_IMAGE}" \
-              --push \
-              .
+          if docker buildx imagetools inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+            echo "Using existing runtime base image: $BASE_IMAGE"
+            exit 0
           fi
+          args=()
+          if [[ "${{ matrix.arch }}" == amd64 ]]; then
+            args+=(--build-arg "PYTORCH_BASE_IMAGE=$PYTORCH_BASE_IMAGE")
+          fi
+          docker buildx build --platform linux/${{ matrix.arch }} \
+            -f Dockerfile.physicsnemo-serve.runtime-base${{ matrix.dockerfile_suffix }} \
+            "${args[@]}" -t "$BASE_IMAGE" --push .
 
       - name: Build and push main image
         run: |
-          docker buildx build \
-            -f Dockerfile.physicsnemo-serve.scicomp-rust-slim \
-            --build-arg PHYSICSNEMO_SERVE_BUILD_AIFS2ENS=1 \
-            --build-context "aifs2ens-fixtures=docker-image://${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}@${AIFS2ENS_FIXTURE_DIGEST}" \
+          # AIFS2ENS is qualified only on the AMD64 NGC stack.
+          args=()
+          if [[ "${{ matrix.arch }}" == amd64 ]]; then
+            args+=(--build-arg PHYSICSNEMO_SERVE_BUILD_AIFS2ENS=1
+                   --build-context "aifs2ens-fixtures=docker-image://${IMAGE_REPO}@${AIFS2ENS_FIXTURE_DIGEST}")
+          fi
+          docker buildx build --platform linux/${{ matrix.arch }} \
+            -f Dockerfile.physicsnemo-serve.scicomp-rust-slim${{ matrix.dockerfile_suffix }} \
+            "${args[@]}" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --build-arg PHYSICSNEMO_SERVE_RUNTIME_BASE_IMAGE=${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_RUNTIME_BASE_IMAGE }}:${{ env.RUNTIME_BASE_TAG }} \
-            -t ${{ vars.NGC_REGISTRY }}/${{ secrets.NGC_ORG }}/${{ secrets.NGC_IMAGE }}:${{ steps.tag.outputs.tag }} \
-            --push \
-            .
+            --build-arg "PHYSICSNEMO_SERVE_RUNTIME_BASE_IMAGE=$BASE_IMAGE" \
+            -t "${IMAGE_REPO}:${{ steps.tag.outputs.tag }}${{ matrix.suffix }}" \
+            --push .

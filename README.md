@@ -36,6 +36,7 @@ Additional getting-started paths:
 - **Export a model for native inference** — see [PhysicsNeMo Model Builder and C++ Inference SDK](native-inference/README.md) for the development builder, model packages and standalone C++ SDK.
 - **Use a cloud service** — see [onboarding.md](docs/onboarding.md) for REST API examples (list workflows, submit runs, fetch results)
 - **Author a new plugin** — see [plugin-authoring-guide.md](docs/plugin-authoring-guide.md) for layout, hooks, and local validation
+- **Ask an AI agent to integrate a model** — use the portable [`model-plugin`](.agents/skills/model-plugin/SKILL.md) skill
 - **Understand the cloud service** — see [inference-service-user-guide.md](docs/inference-service-user-guide.md) for architecture, configuration, and cloud service deployment (including Lepton.AI)
 
 ## Core Pieces

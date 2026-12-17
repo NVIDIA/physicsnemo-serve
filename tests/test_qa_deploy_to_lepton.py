@@ -13,6 +13,133 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+UNPLACED_STATUS = """State:      LeptonDeploymentState.Starting
+Replicas List:
+┏━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+│ endpoint… │ ReplicaReadinessReason… │ no quota limit but 76/76 │
+│           │                         │ node(s) unassignable due │
+│           │                         │ to insufficient resource │
+└────────────┴─────────────────────────┴──────────────────────────┘
+0 out of 1 replicas ready.
+"""
+
+
+@pytest.mark.parametrize(
+    ("status", "status_code", "flags", "returncode"),
+    [
+        pytest.param(UNPLACED_STATUS, 0, ["--fail-on-unplaced"], 1, id="unplaced"),
+        pytest.param(
+            UNPLACED_STATUS.replace(
+                "no quota limit but 76/76", "No available nodes for"
+            ).replace("node(s) unassignable due", "any of the replicas"),
+            0,
+            ["--fail-on-unplaced"],
+            1,
+            id="no-nodes",
+        ),
+        pytest.param(
+            UNPLACED_STATUS.replace(
+                "node(s) unassignable due", "waiting for image pull"
+            ),
+            0,
+            ["--fail-on-unplaced"],
+            0,
+            id="unknown-placement",
+        ),
+        pytest.param(
+            UNPLACED_STATUS.replace("76/76", "3/76"),
+            0,
+            ["--fail-on-unplaced"],
+            0,
+            id="partial-scheduler-diagnostic",
+        ),
+        pytest.param(
+            UNPLACED_STATUS.replace("76/76", "3/76")
+            + "\nThere are earlier terminations. Detailed Info:\n"
+            + "│ earlier attempt │ 76/76 node(s) unassignable │\n",
+            0,
+            ["--fail-on-unplaced"],
+            0,
+            id="earlier-termination",
+        ),
+        pytest.param(
+            UNPLACED_STATUS.replace("Starting", "Running"),
+            0,
+            ["--fail-on-unplaced"],
+            0,
+            id="running",
+        ),
+        pytest.param(UNPLACED_STATUS, 1, ["--fail-on-unplaced"], 0, id="status-error"),
+        pytest.param(UNPLACED_STATUS, 0, [], 0, id="legacy-caller"),
+        pytest.param(
+            UNPLACED_STATUS, 0, ["--no-wait", "--fail-on-unplaced"], 0, id="no-wait"
+        ),
+    ],
+)
+def test_deploy_handles_confirmed_unplaced_replica(
+    tmp_path, status, status_code, flags, returncode
+):
+    fake_lep = tmp_path / "lep"
+    fake_lep.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1 $2" = "endpoint status" ]; then\n'
+        '    printf "%s\\n" "$FAKE_STATUS"\n'
+        '    exit "$FAKE_STATUS_CODE"\n'
+        "fi\n"
+    )
+    fake_lep.chmod(0o755)
+    fake_date = tmp_path / "date"
+    fake_date.write_text(
+        "#!/bin/sh\n"
+        'if [ -e "$FAKE_DATE_MARKER" ]; then echo 601; else\n'
+        '    touch "$FAKE_DATE_MARKER"\n'
+        "    echo 0\n"
+        "fi\n"
+    )
+    fake_date.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_DATE_MARKER": str(tmp_path / "date-called"),
+        "FAKE_STATUS": status,
+        "FAKE_STATUS_CODE": str(status_code),
+        "LEPTON_WORKSPACE_ID": "workspace",
+        "LEPTON_WORKSPACE_TOKEN": "workspace-token",
+        "LEPTON_ENDPOINT_TOKEN": "endpoint-token",
+    }
+    result = subprocess.run(
+        [
+            str(REPO_ROOT / "qa" / "scripts" / "deploy-to-lepton.sh"),
+            "--source",
+            "custom",
+            "--skip-build",
+            "--skip-push",
+            "--no-mount",
+            "--image-name",
+            "example.invalid/image",
+            "--image-tag",
+            "test",
+            "--port",
+            "8000",
+            "--endpoint-name",
+            "test-endpoint",
+            *flags,
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == returncode, result.stdout + result.stderr
+    if returncode:
+        assert "could not place endpoint test-endpoint within 600s" in result.stderr
+        assert "==> Deployment summary" not in result.stdout
+    else:
+        assert "==> Deployment summary" in result.stdout
+
+
 @pytest.mark.parametrize("mount_enabled", [True, False])
 def test_deploy_preview_redacts_sensitive_env_names_case_insensitively(
     tmp_path, mount_enabled

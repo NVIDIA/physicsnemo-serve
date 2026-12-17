@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Linux CI Timing
+
+on:
+  workflow_dispatch:
+    inputs:
+      pytest_workers:
+        description: Run Linux pytest with one worker (serial control) or four workers
+        type: choice
+        options: ['1', '4']
+        default: '4'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-ref:
+    name: Verify timing ref
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require main or a numbered PR mirror
+        shell: python3 {0}
+        run: |
+          import os
+          import re
+
+          if not re.fullmatch(r"refs/heads/(main|pull-request/[0-9]+)", os.environ["GITHUB_REF"]):
+              raise SystemExit("Timing requires main or a numbered pull-request mirror.")
+
+  timing:
+    needs: [verify-ref]
+    # GitHub prefixes the called jobs with this name, keeping them distinct from required CI checks.
+    name: Pytest timing (${{ inputs.pytest_workers }} workers)
+    uses: ./.github/workflows/ci.yml
+    with:
+      pytest_workers: ${{ inputs.pytest_workers }}

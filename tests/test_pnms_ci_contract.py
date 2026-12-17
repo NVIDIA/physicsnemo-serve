@@ -8,6 +8,7 @@ import re
 import struct
 import subprocess
 import sys
+from xml.etree import ElementTree
 
 import pytest
 import yaml
@@ -90,16 +91,40 @@ def test_profile_workflow_isolates_two_invocations_in_one_caller_run(tmp_path):
     assert len(set(stage_names)) == len(set(artifact_names)) == 2
 
 
-def test_cpu_ci_adds_pnms_contracts_and_keeps_existing_sdk_gates():
+def test_cpu_ci_adds_pnms_contracts_and_keeps_existing_sdk_gates(monkeypatch, tmp_path):
+    from scripts import run_ci_pytest
+
     jobs = workflow("ci.yml")["jobs"]
     steps = jobs["inference-cpu"]["steps"]
     selected = next(
         step for step in steps if step.get("name") == "Test unified pnms CPU contracts"
     )
-    assert "tests/test_pnms*.py" in selected["run"]
+    assert "-m scripts.run_ci_pytest sdk" in selected["run"]
     assert "cargo build --locked -p inference_server" in selected["run"]
     assert "redis==" in selected["run"]
-    assert "-o xfail_strict=true" in selected["run"]
+    assert "pytest-xdist==3.8.0" in selected["run"]
+
+    invocations = []
+
+    def record(selection, options, evidence, name):
+        invocations.append((set(selection), options))
+        return 0
+
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(run_ci_pytest, "run_pytest", record)
+    monkeypatch.setattr(
+        sys, "argv", ["run_ci_pytest", "sdk", "--evidence", str(tmp_path)]
+    )
+    assert run_ci_pytest.main() == 0
+    (parallel, parallel_options), (serial, serial_options) = invocations
+    assert serial == {"tests/test_pnms_native.py", "tests/test_pnms_cfd.py"}
+    assert parallel.isdisjoint(serial)
+    assert parallel | serial == {
+        str(path) for path in Path("tests").glob("test_pnms*.py")
+    }
+    for options in (parallel_options, serial_options):
+        assert options[:3] == ["-q", "-o", "xfail_strict=true"]
+
     graph_setup = next(
         step
         for step in steps
@@ -115,6 +140,144 @@ def test_cpu_ci_adds_pnms_contracts_and_keeps_existing_sdk_gates():
         "Test Rust native worker with the installed CPU workflow host",
     } <= names
     assert {"inference-windows", "inference-windows-aoti", "rust-test"} <= jobs.keys()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="The CI pytest runner targets Linux"
+)
+@pytest.mark.parametrize("workers", (1, 4))
+def test_ci_pytest_runner_reports_outcomes_and_propagates_failures(tmp_path, workers):
+    if workers == 4:
+        pytest.importorskip("xdist")
+
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_pnms_sample.py").write_text(
+        "import os\n"
+        "import pytest\n"
+        "\n"
+        "def test_worker_count(pytestconfig):\n"
+        "    worker = getattr(pytestconfig, 'workerinput', {})\n"
+        "    assert worker.get('workercount', 1) == int(os.environ['TEST_CI_WORKERS'])\n"
+        "\n"
+        "def test_failing():\n"
+        "    assert False\n"
+        "\n"
+        "def test_skipped():\n"
+        "    pytest.skip('intentional skip')\n"
+    )
+    for fixture in ("native", "cfd"):
+        (tests / f"test_pnms_{fixture}.py").write_text(
+            f"def test_{fixture}(pytestconfig):\n"
+            "    assert not hasattr(pytestconfig, 'workerinput')\n"
+        )
+
+    sample_cases = {
+        "tests/test_pnms_sample.py::test_worker_count": "passed",
+        "tests/test_pnms_sample.py::test_failing": "failed",
+        "tests/test_pnms_sample.py::test_skipped": "skipped",
+    }
+    serial_cases = {
+        "tests/test_pnms_native.py::test_native": "passed",
+        "tests/test_pnms_cfd.py::test_cfd": "passed",
+    }
+    expected = {"serial-control": sample_cases | serial_cases}
+    if workers == 4:
+        expected = {"parallel": sample_cases, "serial-fixtures": serial_cases}
+
+    evidence = tmp_path / "evidence"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.run_ci_pytest",
+            "sdk",
+            "--workers",
+            str(workers),
+            "--evidence",
+            str(evidence),
+        ],
+        cwd=tmp_path,
+        env=os.environ
+        | {
+            "PYTHONPATH": str(ROOT),
+            "PYTEST_ADDOPTS": "",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_PLUGINS": "xdist.plugin" if workers == 4 else "",
+            "TEST_CI_WORKERS": str(workers),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, (
+        result.stdout + result.stderr
+    )
+    assert {path.name for path in evidence.iterdir()} == {
+        f"{name}.{extension}" for name in expected for extension in ("json", "xml")
+    }
+
+    junit_tags = {"passed": [], "failed": ["failure"], "skipped": ["skipped"]}
+    for name, cases in expected.items():
+        records = json.loads((evidence / f"{name}.json").read_text())
+        call_outcomes = [
+            (record["nodeid"], record["outcome"])
+            for record in records
+            if record["stage"] == "call"
+        ]
+        assert sorted(call_outcomes) == sorted(cases.items())
+
+        report = ElementTree.parse(evidence / f"{name}.xml")
+        assert {
+            case.attrib["name"]: [child.tag for child in case]
+            for case in report.iter("testcase")
+        } == {
+            nodeid.split("::")[-1]: junit_tags[outcome]
+            for nodeid, outcome in cases.items()
+        }
+
+
+def test_manual_pytest_timing_uses_distinct_workflow_and_check_names():
+    ci = workflow("ci.yml")
+    assert set(ci[True]) == {"push", "workflow_call"}
+    assert ci[True]["push"]["branches"] == ["main", "pull-request/[0-9]+"]
+    worker_default = ci[True]["workflow_call"]["inputs"]["pytest_workers"]["default"]
+    assert worker_default == "4"
+
+    timing = workflow("ci_pytest_timing.yml")
+    assert timing["name"] != ci["name"]
+    assert set(timing[True]) == {"workflow_dispatch"}
+    workers = timing[True]["workflow_dispatch"]["inputs"]["pytest_workers"]
+    assert workers["options"] == ["1", "4"]
+    assert workers["default"] == worker_default
+
+    assert set(timing["jobs"]) == {"verify-ref", "timing"}
+    caller = timing["jobs"]["timing"]
+    assert caller["needs"] == ["verify-ref"]
+    assert caller["name"].startswith("Pytest timing (")
+    assert caller["uses"] == "./.github/workflows/ci.yml"
+    assert caller["with"]["pytest_workers"] == "${{ inputs.pytest_workers }}"
+
+    verify_ref = timing["jobs"]["verify-ref"]
+    assert verify_ref["runs-on"] == "ubuntu-latest"
+    assert verify_ref["permissions"] == {}
+    for ref, expected_exit in {
+        "refs/heads/main": 0,
+        "refs/heads/pull-request/46": 0,
+        "refs/heads/pull-request/topic": 1,
+        "refs/heads/pull-request/46/topic": 1,
+        "refs/heads/feature": 1,
+        "refs/tags/pull-request/46": 1,
+    }.items():
+        result = subprocess.run(
+            [sys.executable, "-c", verify_ref["steps"][0]["run"]],
+            env=os.environ | {"GITHUB_REF": ref},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == expected_exit, (ref, result.stdout, result.stderr)
 
 
 @pytest.mark.parametrize(

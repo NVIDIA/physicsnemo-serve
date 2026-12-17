@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Full image reference or short tag (e.g., pr-5-abc1234)"
+        description: "Full image reference, short tag (e.g., pr-5-abc1234), or bare digest with suite=crps"
         required: true
       suite:
         description: "Which suite(s) to run"
@@ -30,6 +30,13 @@ on:
         description: "Binary image tag for parity (defaults to image_tag if not set)"
         required: false
         default: ""
+      crps_candidate_shape:
+        description: "Candidate endpoint shape for CRPS"
+        type: choice
+        default: gpu.4xh100-sxm
+        options:
+          - gpu.4xh100-sxm
+          - gpu.2xh100-sxm
 
 concurrency:
   group: lepton-qa-${{ github.event.issue.number || github.run_id }}
@@ -201,12 +208,17 @@ jobs:
         id: image
         env:
           REQUESTED_IMAGE: ${{ inputs.image_tag }}
+          REQUESTED_SUITE: ${{ inputs.suite }}
           PR_IMAGE: ${{ steps.pr.outputs.image_tag }}
           UPSTREAM_IMAGE: ${{ steps.wr.outputs.image_tag }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             if [[ -z "$REQUESTED_IMAGE" || "$REQUESTED_IMAGE" =~ [[:space:]] ]]; then
               echo "::error::image_tag must be a single image reference or tag"
+              exit 1
+            fi
+            if [[ "$REQUESTED_IMAGE" == sha256:* && "$REQUESTED_SUITE" != crps ]]; then
+              echo "::error::A bare image digest requires suite=crps. Use a full image reference for other suites."
               exit 1
             fi
             TAG="$REQUESTED_IMAGE"
@@ -466,6 +478,7 @@ jobs:
       - name: Run CRPS comparison
         env:
           IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
+          CRPS_CANDIDATE_SHAPE: ${{ inputs.crps_candidate_shape || 'gpu.4xh100-sxm' }}
           LEPTON_WORKSPACE_TOKEN: ${{ secrets.LEPTON_WORKSPACE_TOKEN }}
           LEPTON_WORKSPACE_ID: ${{ secrets.LEPTON_WORKSPACE_ID }}
           LEPTON_NODE_GROUP: ${{ secrets.LEPTON_NODE_GROUP }}
@@ -478,7 +491,13 @@ jobs:
           PULL_SECRET: ${{ secrets.PULL_SECRET }}
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python/e2s_tools
         run: |
-          if [[ "$IMAGE_TAG" == *"/"* ]]; then
+          case "$CRPS_CANDIDATE_SHAPE" in
+            gpu.2xh100-sxm|gpu.4xh100-sxm) ;;
+            *) echo '::error::Unsupported CRPS candidate shape'; exit 1 ;;
+          esac
+          if [[ "$IMAGE_TAG" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            FULL_IMAGE="$DOCKER_REGISTRY/$IMAGE_NAME@$IMAGE_TAG"
+          elif [[ "$IMAGE_TAG" == *"/"* ]]; then
             FULL_IMAGE="$IMAGE_TAG"
           else
             FULL_IMAGE="$DOCKER_REGISTRY/$IMAGE_NAME:$IMAGE_TAG"
@@ -487,7 +506,44 @@ jobs:
             --candidate-image-tag "$FULL_IMAGE" \
             --candidate-service rust \
             --baseline-service python \
-            --candidate-resource-shape gpu.4xh100-sxm
+            --candidate-resource-shape "$CRPS_CANDIDATE_SHAPE" \
+            --artifact-dir "$RUNNER_TEMP/crps-evidence"
+
+      - name: Prepare CRPS comparison evidence
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          EVIDENCE="$RUNNER_TEMP/crps-evidence"
+          mkdir -p "$EVIDENCE/public"
+          for path in "$EVIDENCE"/crps-compare/*/{config,summary}.json; do
+            jq '
+              def image_id:
+                if contains("@") then split("@")[1] else split(":")[-1] end;
+              {
+                run_id, resource_shapes, candidate_materialization_modes,
+                threshold, final_result,
+                candidate_image: (.candidate.image | image_id),
+                baseline_image: (.baseline.image | image_id),
+                comparison_image: (.comparison_image | image_id),
+                comparisons: ((.comparisons // {}) | map_values({
+                  comparison_job_exit_code,
+                  comparison_report: (.comparison_report | {
+                    available, result, max_relative_diff_percent, threshold_percent
+                  })
+                }))
+              }
+            ' "$path" > "$EVIDENCE/public/$(basename "$path")"
+          done
+
+      - name: Preserve CRPS comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lepton-crps-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/crps-evidence/public/*.json
+            ${{ runner.temp }}/crps-evidence/crps-compare/*/*-request.json
 
   # ─── Benchmark: submit batch job ───────────────────────────────────
   benchmark:
